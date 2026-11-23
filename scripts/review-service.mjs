@@ -1497,6 +1497,36 @@ export async function startReviewService(statePath, options = {}) {
   ) {
     throw new ServiceError('invalid_request', 400, 'store must be a store object.');
   }
+  if (options.automationAuthorization !== undefined) {
+    const automation = options.automationAuthorization;
+    if (automation === null || typeof automation !== 'object' || Array.isArray(automation)) {
+      throw new ServiceError(
+        'invalid_server_option',
+        400,
+        'automationAuthorization must be a startup configuration object.',
+      );
+    }
+    if (automation.binding === undefined && typeof automation.bindingPath !== 'string') {
+      throw new ServiceError(
+        'invalid_server_option',
+        400,
+        'automationAuthorization requires a binding object or an explicit bindingPath.',
+      );
+    }
+    if (typeof automation.authorizationDirectory !== 'string' || automation.authorizationDirectory === '') {
+      throw new ServiceError(
+        'invalid_server_option',
+        400,
+        'automationAuthorization requires an explicit authorizationDirectory.',
+      );
+    }
+    if (automation.grantPath !== undefined && typeof automation.grantPath !== 'string') {
+      throw new ServiceError('invalid_server_option', 400, 'automationAuthorization.grantPath must be a string.');
+    }
+    if (automation.serviceId !== undefined && typeof automation.serviceId !== 'string') {
+      throw new ServiceError('invalid_server_option', 400, 'automationAuthorization.serviceId must be a string.');
+    }
+  }
 
   const core = await loadCore();
   const projectRoot = options.projectRoot ?? process.cwd();
@@ -1581,6 +1611,11 @@ export async function startReviewService(statePath, options = {}) {
   const previews = new Map();
   let previewBytes = 0;
   let currentWorkModelPromise;
+  // Opt-in automation maintenance. Both stay null unless startReviewService was
+  // given an explicit `automationAuthorization` startup option; without it no
+  // automation route is registered and the service has no automation writer.
+  let automationModule = null;
+  let automationControl = null;
 
   function currentWorkNow() {
     try {
@@ -1999,7 +2034,7 @@ export async function startReviewService(statePath, options = {}) {
         details: { errors },
       });
     }
-    const result = await queue.enqueue(() => {
+    const result = await queue.enqueue(async () => {
       if (signal.aborted) {
         throw new ServiceError('client_aborted', 499, SAFE_MESSAGES.client_aborted, {
           noResponse: true,
@@ -2352,6 +2387,208 @@ export async function startReviewService(statePath, options = {}) {
     );
   }
 
+  const AUTOMATION_PREVIEW_FIELDS = Object.freeze([
+    'projectId',
+    'operationId',
+    'expectedStateVersion',
+    'expectedDigest',
+    'summary',
+    'changes',
+    'payloadDigest',
+    'timestamp',
+    'nonce',
+  ]);
+  const AUTOMATION_APPLY_FIELDS = Object.freeze([
+    'projectId',
+    'operationId',
+    'payloadDigest',
+    'timestamp',
+    'nonce',
+  ]);
+
+  function exactAutomationFields(body, fields) {
+    return (
+      isRecord(body) &&
+      fields.every((key) => Object.hasOwn(body, key)) &&
+      Object.keys(body).every((key) => fields.includes(key))
+    );
+  }
+
+  function requireAutomation() {
+    if (!automationModule || !automationControl) {
+      throw new ServiceError(
+        'automation_not_configured',
+        503,
+        'Automation maintenance is not configured for this service.',
+      );
+    }
+    return automationControl;
+  }
+
+  // The three automation handlers speak only the independent HMAC credential.
+  // No session cookie, `x-review-action`, CSRF origin relaxation or conversation
+  // authorization is read here; the route table marks all of them false.
+  async function handleAutomationPreview(req, res, signal, controller) {
+    const control = requireAutomation();
+    checkContentHeaders(req, maxBodyBytes);
+    const body = await readJsonBody(req, res, controller, {
+      maxBytes: maxBodyBytes,
+      timeoutMs: bodyTimeoutMs,
+    });
+    if (
+      !exactAutomationFields(body, AUTOMATION_PREVIEW_FIELDS) ||
+      typeof body.projectId !== 'string' ||
+      typeof body.operationId !== 'string' ||
+      !Number.isSafeInteger(body.expectedStateVersion) ||
+      typeof body.expectedDigest !== 'string' ||
+      typeof body.summary !== 'string' ||
+      !isRecord(body.changes) ||
+      typeof body.payloadDigest !== 'string' ||
+      typeof body.timestamp !== 'string' ||
+      typeof body.nonce !== 'string'
+    ) {
+      throw new ServiceError('invalid_request', 400, SAFE_MESSAGES.invalid_request);
+    }
+    const grant = await control.authenticate({
+      method: 'POST',
+      route: automationModule.AUTOMATION_ROUTES.preview,
+      operationId: body.operationId,
+      payloadDigest: body.payloadDigest,
+      timestamp: body.timestamp,
+      nonce: body.nonce,
+      signature: req.headers[automationModule.AUTOMATION_SIGNATURE_HEADER],
+      // Authentication permits probing an already committed exact retry after
+      // expiry/revocation. New writes are independently re-authorized under the
+      // store transaction's control lock.
+      allowInactive: false,
+    });
+    const result = await control.preview(
+      {
+        projectId: body.projectId,
+        operationId: body.operationId,
+        expectedStateVersion: body.expectedStateVersion,
+        expectedDigest: body.expectedDigest,
+        summary: body.summary,
+        changes: body.changes,
+        payloadDigest: body.payloadDigest,
+      },
+      { grant, timestamp: body.timestamp, nonce: body.nonce },
+    );
+    if (signal.aborted || res.destroyed) return;
+    sendJson(req, res, 200, { ok: true, ...result });
+  }
+
+  async function handleAutomationApply(req, res, signal, controller) {
+    const control = requireAutomation();
+    checkContentHeaders(req, maxBodyBytes);
+    const body = await readJsonBody(req, res, controller, {
+      maxBytes: maxBodyBytes,
+      timeoutMs: bodyTimeoutMs,
+    });
+    if (
+      !exactAutomationFields(body, AUTOMATION_APPLY_FIELDS) ||
+      typeof body.projectId !== 'string' ||
+      typeof body.operationId !== 'string' ||
+      typeof body.payloadDigest !== 'string' ||
+      typeof body.timestamp !== 'string' ||
+      typeof body.nonce !== 'string'
+    ) {
+      throw new ServiceError('invalid_request', 400, SAFE_MESSAGES.invalid_request);
+    }
+    const grant = await control.authenticate({
+      method: 'POST',
+      route: automationModule.AUTOMATION_ROUTES.apply,
+      operationId: body.operationId,
+      payloadDigest: body.payloadDigest,
+      timestamp: body.timestamp,
+      nonce: body.nonce,
+      signature: req.headers[automationModule.AUTOMATION_SIGNATURE_HEADER],
+      allowInactive: true,
+    });
+    if (body.projectId !== control.binding.projectId) {
+      throw new ServiceError(
+        'automation_binding_mismatch',
+        403,
+        'The request project does not match the automation binding.',
+      );
+    }
+    const frozen = await automationModule.loadFrozenPlan(
+      control.authorizationDirectory,
+      body.operationId,
+    );
+    if (frozen.payloadDigest !== body.payloadDigest) {
+      throw new ServiceError(
+        'automation_stale_plan',
+        409,
+        'The frozen plan does not match the signed payload digest; preview again.',
+      );
+    }
+    if (frozen.plan.projectId !== control.binding.projectId) {
+      throw new ServiceError(
+        'automation_binding_mismatch',
+        403,
+        'The frozen plan belongs to another project.',
+      );
+    }
+    if (typeof store.applyAutomationMaintenance !== 'function') {
+      throw new ServiceError('store_unavailable', 503, SAFE_MESSAGES.store_unavailable);
+    }
+    const context = control.verifiedContext();
+    const result = await queue.enqueue(async () => {
+      if (signal.aborted) {
+        throw new ServiceError('client_aborted', 499, SAFE_MESSAGES.client_aborted, {
+          noResponse: true,
+        });
+      }
+      // Keep mutating requests serialized by the service queue. The nonce lock
+      // is released before entering the store transaction; its final grant and
+      // revocation decision is repeated under the store-held control lock.
+      await control.recordRequestNonce(grant, { nonce: body.nonce, timestamp: body.timestamp });
+      return store.applyAutomationMaintenance(frozen, context);
+    }, signal);
+    if (signal.aborted || res.destroyed) return;
+    sendJson(req, res, 200, { ok: true, ...result });
+  }
+
+  async function handleAutomationStatus(req, res, signal) {
+    const control = requireAutomation();
+    const params = new URLSearchParams(parseTarget(req).search);
+    const keys = [...params.keys()];
+    const operationId = params.get('operationId');
+    const timestamp = params.get('timestamp');
+    const nonce = params.get('nonce');
+    if (
+      keys.length !== 3 ||
+      !keys.includes('operationId') ||
+      !keys.includes('timestamp') ||
+      !keys.includes('nonce') ||
+      typeof operationId !== 'string' ||
+      typeof timestamp !== 'string' ||
+      typeof nonce !== 'string'
+    ) {
+      throw new ServiceError('invalid_request', 400, SAFE_MESSAGES.invalid_request);
+    }
+    const payloadDigest = automationModule.statusPayloadDigest(operationId);
+    const grant = await control.authenticate({
+      method: 'GET',
+      route: automationModule.AUTOMATION_ROUTES.status,
+      operationId,
+      payloadDigest,
+      timestamp,
+      nonce,
+      signature: req.headers[automationModule.AUTOMATION_SIGNATURE_HEADER],
+      allowInactive: true,
+    });
+    await control.recordRequestNonce(grant, { nonce, timestamp });
+    const described = await control.describe(operationId, store);
+    if (signal.aborted || res.destroyed) return;
+    sendJson(req, res, 200, {
+      ok: true,
+      projectId: control.binding.projectId,
+      ...described,
+    });
+  }
+
   const routes = new Map([
     [
       '/',
@@ -2679,6 +2916,68 @@ export async function startReviewService(statePath, options = {}) {
   server.on('error', () => {
     // Runtime socket errors are handled per request; keep the process alive.
   });
+
+  // Opt-in automation maintenance: mounted only when the startup option exists.
+  // The binding/policy/build/state/service checks run here, against the actual
+  // loopback origin, before any route becomes reachable. A mismatch fails the
+  // whole start rather than leaving a write path mounted.
+  if (options.automationAuthorization) {
+    const config = options.automationAuthorization;
+    try {
+      automationModule = await import('./automation-authorization.mjs');
+      automationControl = await automationModule.openAutomationControl({
+        ...(config.binding === undefined ? {} : { binding: config.binding }),
+        ...(config.bindingPath === undefined ? {} : { bindingPath: config.bindingPath }),
+        authorizationDirectory: config.authorizationDirectory,
+        ...(config.grantPath === undefined ? {} : { grantPath: config.grantPath }),
+        ...(config.serviceId === undefined ? {} : { serviceId: config.serviceId }),
+        // The binding and Grant/1 store the canonical origin with a trailing
+        // slash (`http://127.0.0.1:<port>/`), matching project-binding. Compose
+        // that exact form here so the strict comparison sees one representation.
+        serviceUrl: `${expectedOrigin}/`,
+        statePath: canonicalPath,
+        clock: options.clock,
+        ...(config.io === undefined ? {} : { io: config.io }),
+      });
+    } catch (error) {
+      try {
+        await close();
+      } catch {
+        // Preserve the automation startup error.
+      }
+      const code = typeof error?.code === 'string' ? error.code : 'automation_startup_failed';
+      throw new ServiceError(
+        code,
+        503,
+        'Automation authorization does not match this service; no automation route was mounted.',
+        { cause: error },
+      );
+    }
+    routes.set(automationModule.AUTOMATION_ROUTES.preview, {
+      allow: 'POST',
+      session: false,
+      originRequired: false,
+      actionRequired: false,
+      queryAllowed: false,
+      handler: handleAutomationPreview,
+    });
+    routes.set(automationModule.AUTOMATION_ROUTES.apply, {
+      allow: 'POST',
+      session: false,
+      originRequired: false,
+      actionRequired: false,
+      queryAllowed: false,
+      handler: handleAutomationApply,
+    });
+    routes.set(automationModule.AUTOMATION_ROUTES.status, {
+      allow: 'GET',
+      session: false,
+      originRequired: false,
+      actionRequired: false,
+      queryAllowed: true,
+      handler: handleAutomationStatus,
+    });
+  }
 
   async function close() {
     if (closePromise) return closePromise;

@@ -577,6 +577,82 @@ function targetMatchesOldSnapshot(reread, oldDigest, oldSize, oldStat) {
   return true;
 }
 
+/**
+ * Projection of one committed map-update record. Shared by the automation
+ * replay path, the operation receipt and the read-only status probe so all three
+ * report the same fields.
+ */
+function automationMapUpdateReceipt(record) {
+  return {
+    mapUpdateId: record.id ?? null,
+    operationId: record.operationId ?? null,
+    payloadDigest: record.payloadDigest ?? null,
+    authorizationRef: record.authorizationRef ?? null,
+    observedStateVersion: record.observedStateVersion ?? null,
+    observedDigest: record.observedDigest ?? null,
+    resultingStateVersion: record.resultingStateVersion ?? null,
+    changedNodeIds: [...(record.changedNodeIds ?? [])],
+    addedEdgeIds: [...(record.addedEdgeIds ?? [])],
+    addedEvidenceIds: [...(record.addedEvidenceIds ?? [])],
+    addedCheckIds: [...(record.addedCheckIds ?? [])],
+    createdAt: record.createdAt ?? null,
+    summary: record.summary ?? null,
+  };
+}
+
+/**
+ * Find an already-committed operation. Same operation with a different payload
+ * is a conflict, never a second record. Returns null when nothing matches.
+ */
+function findAutomationReplay(state, operationId, payloadDigest) {
+  const prior = (state.mapUpdates ?? []).find((item) => item?.operationId === operationId);
+  if (!prior) return null;
+  if (prior.payloadDigest !== payloadDigest) {
+    throw new StoreError(
+      'automation_plan_conflict',
+      'This operationId was already committed with a different payload digest.',
+      { status: 409, commitStatus: 'not_committed' },
+    );
+  }
+  return prior;
+}
+
+function automationReplayResult(record, state, digest, viewStatus) {
+  return {
+    ok: true,
+    outcome: 'replayed',
+    commitStatus: 'verified_existing_record',
+    replayed: true,
+    operationId: record.operationId,
+    mapUpdateId: record.id,
+    payloadDigest: record.payloadDigest,
+    stateVersion: state.stateVersion,
+    digest,
+    receipt: automationMapUpdateReceipt(record),
+    viewStatus: clone(viewStatus),
+  };
+}
+
+/**
+ * Map the offline maintenance-transition codes onto the automation surface.
+ * The guard itself is unchanged; only the vocabulary is stable for clients.
+ */
+function automationTransitionFailure(error) {
+  if (error instanceof StoreError && /^automation_/.test(error.code ?? '')) return error;
+  const map = {
+    stale_maintenance_plan: ['automation_stale_plan', 409],
+    maintenance_key_conflict: ['automation_plan_conflict', 409],
+    project_mismatch: ['automation_binding_mismatch', 403],
+    maintenance_read_only: ['automation_policy_mismatch', 409],
+  };
+  const [code, status] = map[error?.code] ?? ['automation_plan_rejected', 400];
+  return new StoreError(code, 'The maintenance transition refused this plan.', {
+    status,
+    commitStatus: 'not_committed',
+    cause: error,
+  });
+}
+
 function serialiseState(state) {
   try {
     return Buffer.from(`${canonicalStringify(state)}\n`, 'utf8');
@@ -2669,6 +2745,320 @@ function createStore({
         const rendered = await renderView(cachedState, nextDigest);
         return { ok: true, outcome: rendered.status === 'pending' ? 'saved_view_pending' : 'saved', commitStatus: 'verified', captureId: applied.capture.id, resultingStateVersion: cachedState.stateVersion, currentStateVersion: cachedState.stateVersion, currentDigest, viewStatus: clone(rendered) };
       });
+    },
+
+    /**
+     * One restricted automation maintenance transaction.
+     *
+     * The caller (`automation-authorization.mjs`) has already authenticated an
+     * independent HMAC request, loaded a frozen plan and minted a
+     * `verifiedContext`. This method owns only the store side: the serial queue,
+     * the live state lock, the narrow policy transition, the authorization
+     * control lock around the final decision/attempt/receipt, and the ordinary
+     * staged commit + readback. It never interprets a permission boolean and
+     * never takes a path, command or grant from the request.
+     *
+     * A replay is answered before any write decision from committed state: the
+     * same `operationId` + full plan `payloadDigest` returns the original
+     * map-update receipt without a new version, backup or grant check.
+     *
+     * @param {{plan: object, payloadDigest: string}} frozenPlan
+     * @param {object} verifiedContext
+     */
+    async applyAutomationMaintenance(frozenPlan, verifiedContext) {
+      if (!isRecord(frozenPlan) || !isRecord(frozenPlan.plan)) {
+        throw new StoreError('invalid_maintenance_plan', 'A frozen automation plan is required.', {
+          status: 400,
+          commitStatus: 'not_committed',
+        });
+      }
+      const plan = frozenPlan.plan;
+      // Migration and other core store clients do not load opt-in automation.
+      let isVerifiedAutomationContext;
+      try {
+        ({ isVerifiedAutomationContext } = await import('./automation-context.mjs'));
+      } catch (cause) {
+        throw new StoreError('automation_not_configured', 'The automation context module could not be loaded.', {
+          status: 503,
+          commitStatus: 'not_committed',
+          cause,
+        });
+      }
+      if (
+        !isVerifiedAutomationContext(verifiedContext) ||
+        typeof verifiedContext.acquireControlLock !== 'function' ||
+        typeof verifiedContext.assertControlLock !== 'function' ||
+        typeof verifiedContext.releaseControlLock !== 'function' ||
+        typeof verifiedContext.reauthorize !== 'function' ||
+        typeof verifiedContext.recordAttempt !== 'function' ||
+        typeof verifiedContext.completeAttempt !== 'function'
+      ) {
+        throw new StoreError(
+          'automation_not_authorized',
+          'A verified automation authorization context is required.',
+          { status: 403, commitStatus: 'not_committed' },
+        );
+      }
+      return enqueue(async () => {
+        ensureOpen();
+        // Replay probe: an exact retry needs neither a live grant nor a write.
+        await ensureLock();
+        const probe = await loadDisk({ forWrite: false });
+        const probeDigest = sha256Bytes(canonicalStringify(plan));
+        if (frozenPlan.payloadDigest !== undefined && frozenPlan.payloadDigest !== probeDigest) {
+          throw new StoreError('automation_plan_rejected', 'The frozen payloadDigest does not match the plan.', {
+            status: 400,
+            commitStatus: 'not_committed',
+          });
+        }
+        const probeReplay = findAutomationReplay(probe.state, plan.operationId, probeDigest);
+        if (probeReplay) {
+          return automationReplayResult(probeReplay, probe.state, probe.digest, viewStatus);
+        }
+        ensureWritable();
+        const loaded = await loadDisk({ forWrite: true });
+        const state = loaded.state;
+        const payloadDigest = sha256Bytes(canonicalStringify(plan));
+        // Someone may have committed between the probe and the write read.
+        const prior = findAutomationReplay(state, plan.operationId, payloadDigest);
+        if (prior) {
+          return automationReplayResult(prior, state, loaded.digest, viewStatus);
+        }
+        const { prepareMaintenanceTransition } = await import('./maintain-map.mjs');
+        let transition;
+        try {
+          transition = prepareMaintenanceTransition(state, loaded.digest, plan);
+        } catch (error) {
+          throw automationTransitionFailure(error);
+        }
+        if (transition.replayed) {
+          return automationReplayResult(transition.record, state, loaded.digest, viewStatus);
+        }
+        if (transition.payloadDigest !== payloadDigest) {
+          throw new StoreError('automation_plan_rejected', 'The transition payload digest does not match the plan.', {
+            status: 400,
+            commitStatus: 'not_committed',
+          });
+        }
+        const nextState = transition.state;
+        const record = transition.record;
+        const nextBytes = serialiseState(nextState);
+        if (nextBytes.byteLength > maxStateBytes) {
+          throw new StoreError(
+            'state_too_large',
+            `The next state would be ${nextBytes.byteLength} bytes, above ${maxStateBytes}; refusing to write or truncate.`,
+            { status: 413, commitStatus: 'not_committed', details: { size: nextBytes.byteLength, maxStateBytes } },
+          );
+        }
+        const nextDigest = sha256Bytes(nextBytes);
+
+        let result = null;
+        let failure = null;
+        let lockHeld = false;
+        let lockReleased = false;
+        let receiptRecorded = false;
+        let receiptError = null;
+        try {
+          await verifiedContext.acquireControlLock();
+          lockHeld = true;
+          // Under the control lock: re-read grant/policy/build/revocation and
+          // re-evaluate the narrow policy against the same in-memory state.
+          const authorization = await verifiedContext.reauthorize({
+            state,
+            digest: loaded.digest,
+            stateVersion: state.stateVersion,
+            plan,
+            payloadDigest,
+          });
+          await verifiedContext.recordAttempt({
+            state,
+            digest: loaded.digest,
+            stateVersion: state.stateVersion,
+            plan,
+            payloadDigest,
+            authorization,
+          });
+          let commit;
+          try {
+            commit = await commitStateBytes({
+              statePath,
+              oldBytes: loaded.bytes,
+              oldDigest: loaded.digest,
+              oldStat: loaded.stat,
+              oldVersion: state.stateVersion,
+              nextBytes,
+              nextDigest,
+              io,
+              hooks: options.hooks,
+              maxStateBytes,
+              lockCheck: async () => {
+                await ensureLock();
+                await verifiedContext.assertControlLock();
+              },
+              verifyCommitted: (committedState) => {
+                const problems = [];
+                if (committedState.stateVersion !== nextState.stateVersion) {
+                  problems.push('post-read stateVersion does not match the next version');
+                }
+                const stored = (committedState.mapUpdates ?? []).find((item) => item.id === record.id);
+                if (
+                  !stored ||
+                  stored.operationId !== record.operationId ||
+                  stored.payloadDigest !== record.payloadDigest
+                ) {
+                  problems.push('post-read state does not contain the frozen map update');
+                }
+                if (canonicalStringify(committedState) !== canonicalStringify(nextState)) {
+                  problems.push('post-read state does not match the prepared next state');
+                }
+                return problems;
+              },
+            });
+          } catch (error) {
+            applyCommitFailure(error);
+            throw error;
+          }
+          cachedState = nextState;
+          currentDigest = nextDigest;
+          lastAck = lastAckFromLoaded({ digest: nextDigest, size: nextBytes.byteLength, stat: commit.stat });
+          result = {
+            ok: true,
+            outcome: 'saved',
+            commitStatus: commit.commitStatus ?? 'verified',
+            replayed: false,
+            operationId: plan.operationId,
+            mapUpdateId: record.id,
+            payloadDigest,
+            previousStateVersion: state.stateVersion,
+            previousDigest: loaded.digest,
+            stateVersion: nextState.stateVersion,
+            digest: nextDigest,
+            backupPath: commit.backupPath,
+            directorySync: commit.directorySync,
+            renameAttempts: commit.renameAttempts,
+            changedNodeIds: [...(record.changedNodeIds ?? [])],
+            addedEdgeIds: [...(record.addedEdgeIds ?? [])],
+            addedEvidenceIds: [...(record.addedEvidenceIds ?? [])],
+            addedCheckIds: [...(record.addedCheckIds ?? [])],
+            receipt: automationMapUpdateReceipt(record),
+          };
+          try {
+            await verifiedContext.completeAttempt({ result });
+            receiptRecorded = true;
+          } catch (error) {
+            // The state commit already happened; report the ledger gap instead
+            // of pretending the receipt was written.
+            receiptError = {
+              code: typeof error?.code === 'string' ? error.code : 'automation_receipt_failed',
+            };
+          }
+        } catch (error) {
+          failure = error;
+          if (lockHeld && typeof verifiedContext.failAttempt === 'function') {
+            try {
+              await verifiedContext.failAttempt({ error });
+            } catch {
+              // Keep the original failure; the context already reports its gap.
+            }
+          }
+        } finally {
+          if (lockHeld) {
+            try {
+              lockReleased = await verifiedContext.releaseControlLock();
+            } catch {
+              lockReleased = false;
+            }
+          }
+        }
+        if (failure) {
+          if (failure && typeof failure === 'object' && 'details' in failure) {
+            failure.details = { ...(failure.details ?? {}), authorizationLockReleased: lockReleased };
+          }
+          throw failure;
+        }
+        let rendered;
+        try {
+          rendered = await renderView(cachedState, currentDigest);
+        } catch (error) {
+          rendered = {
+            status: 'pending',
+            path: viewPath,
+            stateVersion: cachedState.stateVersion,
+            fileDigest: currentDigest,
+            error: {
+              code: typeof error?.code === 'string' ? error.code : 'view_failed',
+              message: 'The derived view could not be written.',
+            },
+          };
+        }
+        return {
+          ...result,
+          outcome: rendered.status === 'pending' ? 'saved_view_pending' : 'saved',
+          viewStatus: clone(rendered),
+          receiptRecorded,
+          ...(receiptError ? { receiptError } : {}),
+          authorizationLockReleased: lockReleased,
+        };
+      });
+    },
+
+    /**
+     * Read-only probe of one committed automation operation. It never takes a
+     * write lock, never renders and never requires a valid grant. A failed or
+     * invalid disk read is unavailable, not proof that an operation did not
+     * commit; never substitute a potentially stale cached snapshot.
+     */
+    async describeAutomationOperation(operationId) {
+      ensureOpen();
+      if (typeof operationId !== 'string' || !/^operation:[A-Za-z0-9][A-Za-z0-9._-]{0,150}$/.test(operationId)) {
+        throw new StoreError('invalid_request', 'A valid operationId is required.', { status: 400 });
+      }
+      let state;
+      let digest;
+      try {
+        const loaded = await readStateFile(statePath, { io, maxStateBytes });
+        try {
+          state = JSON.parse(loaded.text);
+        } catch (error) {
+          throw new StoreError('automation_status_unavailable', 'The current state is not valid JSON.', {
+            status: 503,
+            cause: error,
+          });
+        }
+        const errors = validateFullState(state);
+        if (errors.length) {
+          throw new StoreError('automation_status_unavailable', 'The current state failed validation.', {
+            status: 503,
+            details: { errors },
+          });
+        }
+        digest = loaded.digest;
+      } catch (error) {
+        if (error instanceof StoreError && error.code === 'automation_status_unavailable') throw error;
+        throw new StoreError('automation_status_unavailable', 'The current state could not be verified for status.', {
+          status: 503,
+          cause: error,
+        });
+      }
+      const record = (state.mapUpdates ?? []).find((item) => item?.operationId === operationId);
+      if (!record) {
+        return {
+          operationId,
+          committed: false,
+          outcome: 'not_committed',
+          mapUpdateId: null,
+          stateVersion: state.stateVersion ?? null,
+          digest,
+        };
+      }
+      return {
+        operationId,
+        committed: true,
+        outcome: 'committed',
+        ...automationMapUpdateReceipt(record),
+        stateVersion: state.stateVersion ?? null,
+        digest,
+      };
     },
 
     async regenerateView() {
