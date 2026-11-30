@@ -2,7 +2,7 @@
 
 import { buildGraphLayout } from './graph-layout.mjs';
 import { graphStyles, initializeGraph, renderGraphShell } from './graph-view.mjs';
-import { deriveNodeIntentSummary, digestValue } from './intent-model.mjs';
+import { deriveNodeIntentSummary, digestValue, getNodeIntentSummaryBrowserSource } from './intent-model.mjs';
 import { deriveCurrentWorkIndex, deriveFeatureProgress, featureContextFingerprintContent, getFeatureProgressBrowserSource } from './feature-progress.mjs';
 import { initializeReview, renderDeferQueue, renderDirectory } from './review-ui.mjs';
 import { nodeDisplayHtml, nodeDisplayProjection, nodeDisplayText, nodeWorkCounts, nodeWorkCoverage, nodeWorkEmptyText, nodeWorkIndexByNode, nodeWorkListLabel, nodeWorkSummaryText } from './node-display.mjs';
@@ -139,47 +139,120 @@ function currentWorkByNode(state) {
 }
 
 function graphData(state, progress = featureProgressData(state)) {
-  const claims = asArray(state.intentClaims);
-  const roadmapByNode = new Map(asArray(state.roadmapItems)
-    .filter((item) => item && typeof item.nodeId === 'string')
+  return graphDataForState(state, {
+    labels: GRAPH_LABELS,
+    edgeLabels: EDGE_LABELS,
+    // Server side: the canonical intent model is the single source of truth for
+    // a node's derived status. The browser receives the same source via
+    // `intentSummaryApi` so the two can never drift.
+    intentSummaryApi: { deriveNodeIntentSummary },
+    nodeDisplayProjection,
+    nodeDisplayText,
+    featureProgressApi: { deriveFeatureProgress },
+    featureProgressCardLines,
+  }, progress.view);
+}
+
+/** Exact client/bootstrap graph projection from one supplied complete state. */
+function graphDataForState(state, helpers, suppliedProgress = null) {
+  const asArray = (value) => Array.isArray(value) ? value : [];
+  const record = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  const claims = asArray(state?.intentClaims).filter(record);
+  const progressView = suppliedProgress || helpers.featureProgressApi.deriveFeatureProgress(state, { includeRetired: true });
+  const progressByNode = new Map(asArray(progressView?.features).map((feature) => [feature.nodeId, feature]));
+  const nodes = asArray(state?.nodes).filter(record);
+  const edges = asArray(state?.edges).filter(record);
+  const nodesById = new Map(nodes.map((node) => [node.id, node]));
+  const evidenceById = new Map(asArray(state?.evidence).filter(record).map((item) => [item.id, item]));
+  const decisionsById = new Map(asArray(state?.decisions).filter(record).map((item) => [item.id, item]));
+  const roadmapByNode = new Map(asArray(state?.roadmapItems)
+    .filter((item) => record(item) && typeof item.nodeId === 'string')
     .map((item) => [item.nodeId, item]));
+  // One pass per index instead of a filter/scan per node: the history read
+  // renders many versions of the same shape, and a nested O(N*E) scan would
+  // make every scrub progressively slower on real projects.
+  const claimsByNode = new Map();
+  for (const claim of claims) {
+    if (typeof claim.nodeId !== 'string') continue;
+    const list = claimsByNode.get(claim.nodeId);
+    if (list) list.push(claim); else claimsByNode.set(claim.nodeId, [claim]);
+  }
+  const edgeRefsByNode = new Map();
+  const addEdgeRef = (nodeId, edge) => {
+    const list = edgeRefsByNode.get(nodeId);
+    if (list) list.push(edge); else edgeRefsByNode.set(nodeId, [edge]);
+  };
+  for (const edge of edges) {
+    if (typeof edge.from !== 'string' || typeof edge.to !== 'string') continue;
+    addEdgeRef(edge.from, edge);
+    if (edge.to !== edge.from) addEdgeRef(edge.to, edge);
+  }
+  // The search index keeps the raw saved text, not a re-serialised record: a
+  // version diff can add thousands of records, and stringifying every claim,
+  // decision and evidence item for every card would be the slowest part of a
+  // historical read while adding nothing a reader could type.
+  const claimText = (claim) => [claim.id, claim.status, claim.statement, asArray(claim.scope).join(' '),
+    asArray(claim.conditions).join(' '), asArray(claim.exceptions).join(' ')].filter((value) => typeof value === 'string' && value).join(' ');
+  const evidenceText = (item) => [item.id, item.kind, item.validation, item.claim].filter((value) => typeof value === 'string' && value).join(' ');
+  const decisionText = (item) => [item.id, item.title, item.rationale, item.chosenOption, item.status]
+    .filter((value) => typeof value === 'string' && value).join(' ');
   const horizonLabels = { now: 'Now', next: 'Next', later: 'Later', unplanned: '未排期' };
   const statusLabels = { idea: '想法', ready: '可开始', in_progress: '进行中', paused: '暂停', closed: '已关闭' };
   return {
-    labels: GRAPH_LABELS,
-    edgeLabels: EDGE_LABELS,
-    nodes: asArray(state.nodes).map((node) => {
-      const summary = deriveNodeIntentSummary(node, claims);
-      const status = summary?.status ?? node.status;
+    labels: helpers.labels,
+    edgeLabels: helpers.edgeLabels,
+    nodes: nodes.map((node) => {
+      // Per-node claims are already grouped; the canonical helper filters by
+      // nodeId internally, so passing only this node's list is the same rule
+      // applied without re-scanning every claim for every node.
+      const nodeClaims = claimsByNode.get(node.id) || [];
+      const summary = helpers.intentSummaryApi.deriveNodeIntentSummary(node, nodeClaims);
+      const status = summary.status;
       const roadmap = node.kind === 'capability' ? roadmapByNode.get(node.id) : null;
-      const feature = node.kind === 'capability' ? progress.byNode.get(node.id) : null;
-      const lines = feature ? featureProgressCardLines(feature) : null;
-      const display = nodeDisplayProjection(node, state);
+      const feature = node.kind === 'capability' ? progressByNode.get(node.id) : null;
+      const lines = feature ? helpers.featureProgressCardLines(feature) : null;
+      const display = helpers.nodeDisplayProjection(node, state);
+      const relationLabels = (edgeRefsByNode.get(node.id) || []).map((edge) => {
+        const otherId = edge.from === node.id ? edge.to : edge.from;
+        const other = nodesById.get(otherId);
+        return `${helpers.edgeLabels?.[edge.kind] ?? edge.kind} ${typeof other?.label === 'string' ? other.label : typeof otherId === 'string' ? otherId : ''}`;
+      });
+      const evidenceTexts = asArray(node.evidenceIds).map((id) => {
+        const item = evidenceById.get(id);
+        return item ? evidenceText(item) : typeof id === 'string' ? id : '';
+      });
+      const decision = decisionsById.get(node.decisionId);
+      const searchable = [node.id, node.label, node.description, node.kind, helpers.labels.kinds?.[node.kind], status,
+        helpers.labels.statuses?.[status], roadmap?.title, roadmap?.summary, roadmap?.horizon, roadmap?.status,
+        lines?.line1, lines?.line2, lines?.aria, helpers.nodeDisplayText(display), record(decision) ? decisionText(decision) : '',
+        ...relationLabels, ...evidenceTexts, ...nodeClaims.map(claimText)]
+        .filter((value) => typeof value === 'string' && value).join(' ').toLocaleLowerCase();
       return {
         id: node.id,
         label: node.label,
         description: node.description,
         kind: node.kind,
         status,
-        anchor: 'node-' + Array.from(new TextEncoder().encode(node.id), (byte) => byte.toString(16).padStart(2, '0')).join(''),
-        kindLabel: node.kindLabel ?? node.kind,
+        anchor: 'node-' + Array.from(new TextEncoder().encode(typeof node.id === 'string' ? node.id : ''), (byte) => byte.toString(16).padStart(2, '0')).join(''),
+        kindLabel: helpers.labels.kinds?.[node.kind] ?? node.kind,
         // The node's own text is its ORIGINAL text, projected by the one shared
         // helper the sidebar and the static map also use; the projection says the
         // purpose is not recorded separately. It travels as plain text: this
         // dialog is read-only and never injects markup.
         sourceLabel: display.sourceLabel,
-        displayText: nodeDisplayText(display),
-        statusLabel: status,
+        displayText: helpers.nodeDisplayText(display),
+        statusLabel: helpers.labels.statuses?.[status] ?? status,
         roadmapLabel: roadmap ? `规划 ${horizonLabels[roadmap.horizon] ?? roadmap.horizon} · ${statusLabels[roadmap.status] ?? roadmap.status}` : undefined,
         progressLine: lines?.line1,
         progressNext: lines?.line2,
         progressDetail: lines?.aria,
         delivery: lines?.delivery ?? null,
+        searchText: searchable,
       };
     }),
-    edges: asArray(state.edges).map((edge) => ({
+    edges: edges.map((edge) => ({
       id: edge.id, from: edge.from, to: edge.to, kind: edge.kind,
-      label: EDGE_LABELS[edge.kind] ?? edge.kind,
+      label: helpers.edgeLabels?.[edge.kind] ?? edge.kind,
     })),
   };
 }
@@ -228,7 +301,7 @@ export function renderReview(snapshot, options = {}) {
   const openProposals = proposals.filter((proposal) => proposal.status === 'open');
   const displayNodes = asArray(state.nodes).map((node) => graphNodeForDisplay(node, claims));
   const featureProgress = featureProgressData(state);
-  const graph = graphData({ ...state, nodes: displayNodes }, featureProgress);
+  const graph = graphData(state, featureProgress);
   const roadmap = deriveRoadmap(state);
   const roadmapCounts = `Now ${roadmap.byHorizon.now} · Next ${roadmap.byHorizon.next} · Later ${roadmap.byHorizon.later} · 未排期 ${roadmap.byHorizon.unplanned}`;
   const timeline = renderGraphTimeShell() + renderTimelineShell(state, snapshot.timelineHistory, { deriveProgress, renderTimelineOverview });
@@ -281,6 +354,8 @@ export function renderReview(snapshot, options = {}) {
     `nodeDisplayProjection: ${nodeDisplayProjection.toString()},\n` +
     `nodeDisplayHtml: ${nodeDisplayHtml.toString()},\n` +
     `nodeDisplayText: ${nodeDisplayText.toString()},\n` +
+    `intentSummaryApi: (${getNodeIntentSummaryBrowserSource()}),\n` +
+    `graphDataForState: ${graphDataForState.toString()},\n` +
     `nodeWorkCounts: ${nodeWorkCounts.toString()},\n` +
     `nodeWorkIndexByNode: ${nodeWorkIndexByNode.toString()},\n` +
     `nodeWorkCoverage: ${nodeWorkCoverage.toString()},\n` +

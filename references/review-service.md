@@ -156,7 +156,10 @@ Routes are limited to:
 - Request headers/timeouts are bounded (headers 5 s, request 10 s, keep-alive
   5 s, max 32 headers). Oversized, malformed, duplicate-sensitive-header,
   invalid-UTF-8 and invalid-JSON requests are rejected before any action is
-  queued.
+  queued; transport `clientError` events map `ERR_HTTP_REQUEST_TIMEOUT` to
+  `408`, `HPE_HEADER_OVERFLOW` to `431`, `HPE_CHUNK_EXTENSIONS_OVERFLOW` to
+  `413` and other malformed client errors to `400`, pausing and closing the
+  socket once flushed.
 - Terminal logs record only review ID, action, target ID, result and phase.
   They do not record statement text, cookies, full request bodies, lock tokens
   or sensitive evidence excerpts.
@@ -347,16 +350,77 @@ untouched.
   edges, names and claim-derived status. The right-hand panel shows only that
   snapshot's node, complete intent fields, relationships and evidence inventory.
   It offers navigation and return-to-now, not review actions. Current directories,
-  records/progress and the original editor are hidden (not destroyed). Their DOM,
-  draft, disclosure/filter state and current graph view/folding are restored on
-  return. Historical node selection does not change the current URL or target.
-- Loading or unavailable history displays no other version's tree as the requested
-  snapshot. New selections abort old reads and use a monotonic response guard, so
-  late results cannot replace a newer point or a return to Now. A current-state
-  refresh revalidates the selected exact snapshot without changing to the current
-  tree. A removed selection remains visibly unavailable, with a route back to Now.
-  Session/source refusal retains the editor and applies the usual stop-writing
-  rules; all POST helpers reject while historical inspection is active.
+  records/progress, the original review editor **and the work editor** are hidden
+  (not destroyed); exactly one of the review form, work editor, roadmap panel,
+  comparison panel and history panel is visible at a time. Their DOM, inputs,
+  selection, draft, disclosure/filter state and the pre-history graph
+  view/folding are restored in place on return, without rebuilding an editor and
+  without a URL write. Historical node selection does not change the current URL
+  or target.
+- The single-column rule holds inside history too: on a **verified** historical
+  snapshot the comparison detail may be opened, and the comparison panel then takes
+  the column while the history panel is hidden (its DOM and selected node are kept).
+  Closing the comparison re-syncs visibility and reveals the same history panel in
+  place — no rebuild, no graph state change, no URL write. If the historical read
+  becomes loading or unavailable, any open comparison is closed first so the
+  history panel (with its message and return-to-Now) is revealed. The right region's
+  `aria-labelledby` names whichever panel currently owns the column (history or
+  comparison detail).
+- While a historical read is in flight, the canvas keeps the **last verified tree**
+  visible but dimmed and inert, explicitly labelled **not the target version** as a
+  transitional preview; the target replaces it only after verification, and the
+  successful scrub is applied with `snapshotTransition:true`. The loading label and
+  the pause of canvas actions are applied immediately, not gated on any transition:
+  a short read usually finishes before it can be noticed, so the canvas does not
+  flash, and only a slower read gently dims the last verified tree as the preview.
+  The time axis itself
+  stays operable throughout: a further drag or a return to Now is accepted, and
+  neither a scrub transition nor a late response may overwrite a newer selection
+  (monotonic guard). Returning to Now by axis scrubbing or previous/next lands as a
+  version-to-version `snapshotTransition:true` too (shared cards keep identity, added/
+  removed cards animate); the explicit "return to Now" action passes no transition and
+  restores Now immediately, as before. A **failed** read clears the canvas and the history detail and
+  never falls back to the current tree posing as the target; a route back to Now and
+  re-selection remain available. A current-state refresh re-reads the selected exact
+  snapshot through a fresh full GET that re-verifies project, version, digest,
+  identity and read-only status; if that revalidation is declined by a guard or the
+  point was removed, the axis stays on the selected historical point and matches the
+  history panel (no "axis on Now / panel on History" split). A superseded
+  `/api/snapshot` 403 does not surface over or rewrite a newer selection. A refresh
+  never restores the editor panel while history is active — including a refresh
+  that began during history and whose await returns after the reader has gone back
+  to Now, and a read that began at Now but saw history entered (or entered and left)
+  while it was in flight. Whether to preserve the editors is decided per request from
+  that read's own captured start state and history-visit generation (a pure function
+  of those locals plus the live booleans, never a shared "current read" variable), so
+  two concurrent reads cannot overwrite each other's decision and wrongly rebuild
+  protected DOM. Preserved, the work editor and review form keep the same DOM,
+  inputs, selection and scroll rather than being rebuilt (only non-editor
+  directories repaint in place). If such a read reports a read-only/stop-write
+  change, the open work editor's preview/save are disabled in place — and re-enabled
+  in place once a later read confirms the state is writable and not stopped — without
+  tearing the form down. A plain explicit refresh at Now rebuilds the form as before.
+  A stop-write reached outside history (e.g. a late `/api/state` 403 that lands after
+  the reader has already returned to Now) also disables the open work editor in place
+  rather than rebuilding it, so a typed draft is never lost regardless of timing. A
+  state landing that reports a strictly older version than the one already current is
+  dropped (non-decreasing): a slow read that resolves after a newer one — or after a
+  verified write bumped the version — cannot roll the current state/canvas back.
+- Returning to Now is always permitted. The guards that block the **first** entry
+  into history (a review submission in flight, a pending reconciliation, a work
+  save/preview/status, or an unconfirmed `unknown` receipt holding the only
+  operationId) never trap a reader already inside history: the Now branch bypasses
+  them. `writeBlocked` (a prior save whose outcome is unverified) does not gate
+  history entry, because read-only inspection writes nothing.
+- The axis and the canvas each announce the two versions separately (the version
+  being displayed, possibly the last verified non-target during a read, and the
+  requested target); the axis is not marked `aria-busy` as a whole, so a screen
+  reader still reaches its controls and the target label. Session/source refusal
+  retains the editor and applies the usual stop-writing rules; all POST helpers,
+  including guarded work preview/save, reject while historical inspection is
+  active. Entering history is refused while a write (review submission, pending
+  reconciliation, work save/preview, or an unconfirmed `unknown` work receipt) is
+  unresolved, so no operationId or receipt is stranded.
 - Historical canvas pan/zoom, collapse, minimap and keyboard navigation remain
   available in ordinary layout, native fullscreen and the window-fill fallback.
   These are display operations, never a restore or replay of the fact source.
@@ -483,6 +547,45 @@ untouched.
   Historical or comparison-only content has no confirm/save/restore action.
   The original editor DOM and draft survive opening/closing comparison and
   travelling back to Now. Comparison navigation does not change the review URL.
+- Comparison and time travel are distinct interactions. Entering history first
+  closes the comparison overlay; dragging the axis is a whole-version switch, not
+  a neighbouring-version stack. The comparison overlay is an additive annotation
+  the canvas combines on top of whatever exact version it already shows, so it may
+  coexist on a **verified** historical snapshot or on Now; the graph merges shared
+  cards and applies the overlay once any transition settles. The read-only
+  comparison detail can be opened from a verified historical snapshot as well as
+  from Now. A quick comparison paint must not preempt a scrub transition: a
+  non-null overlay is ignored only while the target is still unverified (a
+  historical read in flight or no verified tree yet), while clearing to `null` is
+  always applied. A verified historical visit re-verifies its exact snapshot
+  independently of the comparison read. A scrub closes any open comparison; a fast
+  compare is left to the canvas queue and applied after the transition, so no
+  in-flight compare preempts a settle or loses its later locate/diff.
+- The comparison detail shares the single right-hand column with the work editor:
+  opening it temporarily hides (never destroys) an open work editor and keeps its
+  unsaved draft; closing it restores the same editor DOM in place. Neither a
+  historical node selection nor comparison navigation writes the URL or a review
+  target.
+- A rendered compound review target or existing work record is bound to the
+  version+digest it was read against. When a refresh changes either, the human must
+  re-open the target so a fresh baseline is captured: generating a preview or
+  submitting from the stale target is a **hard refusal** (not merely a notice) until
+  re-open rebuilds the form and re-records the basis. This closes the case where an
+  old-DOM callback would otherwise carry old content with the new version+digest. An
+  existing saved work whose `currentRecordId` differs from the current projection is
+  likewise flagged in place and its preview/save blocked. A preview request validates
+  its own request-time version+digest — a late response mismatched with the current
+  basis is discarded — and a save refuses a preview whose recorded basis no longer
+  matches. A verified write read-back does not rebuild a form whose recorded basis no
+  longer matches the just-landed state (that would silently re-bind an old draft/preview
+  to the new version+digest); the sole exception is the read-back of **this** target's
+  own verified save, which reopens the form in its saved (view) state against the new
+  baseline so the "saved" reading is shown — an ordinary quiet GET never rebases a
+  stale draft. Otherwise only a genuine re-open rebases. Writes are never sent
+  while read-only or stopped (a status read/receipt is still preserved); an in-flight
+  save's token/receipt are never touched; an unbound new work draft is not additionally
+  blocked and keeps its typed content, selection and scroll while previewing against
+  the current state.
 - Endpoint reads reuse the guarded exact-version/digest snapshot GET, rechecking
   project, state identity, version, digest and read-only status. A failed endpoint
   clears annotations; cancelled or late responses cannot replace a newer pair.

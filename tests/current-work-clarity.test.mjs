@@ -555,10 +555,36 @@ test('a directory repaint can skip the work panel, and a state read passes that 
   assert.match(apply, /renderDirectoryHosts\(\{ workPanel: options\.workPanel !== false \}\)/);
   const fetch = cut('fetchState');
   assert.match(fetch, /applyServerState\(await readServerState\(\), options\)/);
+  // refreshState reads the body itself (so it can pass a per-request
+  // `preserveEditors` into applyServerState) and threads the caller's options
+  // through: the work-panel option still reaches `applyServerState` unchanged.
   const refresh = cut('refreshState');
-  assert.match(refresh, /fetchState\(\{ workPanel: options\.workPanel \}\)/);
+  assert.match(refresh, /applyServerState\(body, \{\s*\.\.\.options,/);
+  assert.match(refresh, /preserveEditors:\s*shouldPreserveEditors\(/);
+  assert.match(refresh, /await readServerState\(\)/);
+  // Protection is derived per request from that read's own captured history visit,
+  // with no shared "current read" variable: `shouldPreserveEditors` is a pure
+  // function of the captured start values (started-in-history or a mid-flight
+  // enter/leave), so two concurrent reads cannot overwrite each other's decision.
+  const preserve = cut('shouldPreserveEditors');
+  assert.match(preserve, /function shouldPreserveEditors\(startedInHistory, generation\)/);
+  assert.match(preserve, /startedInHistory \|\| Boolean\(historySelection\) \|\| historyVisitGeneration !== generation/);
+  // No stale shared hold/generation left over from the earlier single-variable fix.
+  assert.equal(/editorRebuildHold/.test(source), false, 'no shared editor-rebuild hold');
+  assert.equal(/editorProtectedGeneration/.test(source), false, 'no shared protected-generation variable');
   // Every other caller keeps the old behaviour: the default repaints the panel.
   assert.equal(/renderDirectoryHosts\(\)/.test(source), true, 'the default call site still repaints the work panel');
+  // The timeline refresh (`timelineApi.refresh`, a method — not reachable by the
+  // `function`-based `cut`) must also decide `preserveEditors` *after* the GET
+  // resolves, not as an argument evaluated before the await. Otherwise a read that
+  // began at Now but saw history entered/left while awaiting would rebuild the
+  // preserved work editor. Pin the shape: read the body, then applyServerState with
+  // the landing-time decision inside the same try.
+  const timeline = source.slice(source.indexOf('// Read/update the timeline'), source.indexOf('// Read/update the timeline') + 1200);
+  assert.match(timeline, /const body = await readServerState\(\)/);
+  assert.match(timeline, /applyServerState\(body, \{\s*workPanel:/);
+  assert.match(timeline, /preserveEditors: shouldPreserveEditors\(startedInHistory, generation\)/);
+  assert.equal(/fetchState\(\{\s*workPanel:[\s\S]*?preserveEditors: shouldPreserveEditors/.test(timeline), false, 'timeline refresh must not pre-evaluate preserveEditors as a fetchState argument');
 });
 
 test('a work save updates state without rebuilding the review form element', () => {

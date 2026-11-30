@@ -130,9 +130,32 @@ async function open() {
   await page.waitFor(graphApi+' && document.querySelector("#graph-roadmap")');
   await settle();
 }
-async function version(index) {
+// The axis reports an in-flight read as dataset.status='loading'. Wait for the
+// requested version to be *verified*, not merely selected: dataset.version
+// names the chosen sample, while the canvas identity (getSnapshotInfo) is the
+// tree that actually passed verification. A refused read returns to 'idle'
+// with the previous canvas, so both must agree or this would pass on a mismatch.
+async function version(index, stateVersion) {
+  const wanted = String(stateVersion);
   await page.evaluate(`(()=>{const slider=document.querySelector('#graph-time-range');slider.value=${q(String(index))};slider.dispatchEvent(new Event('input',{bubbles:true}))})()`);
-  await page.waitFor('document.querySelector("#graph-time").getAttribute("aria-busy")==="false"');
+  await page.waitFor(`(()=>{
+    const host=document.querySelector('#graph-time');
+    if(!host||host.dataset.status!=='idle'||host.dataset.mode!=='history'||host.dataset.version!==${q(wanted)})return false;
+    const api=${graphApi};
+    const info=api&&api.getSnapshotInfo&&api.getSnapshotInfo();
+    if(!info||info.inFlight||info.current!==false)return false;
+    try{return String(JSON.parse(info.key).version)===${q(wanted)}}catch{return false}
+  })()`);
+  await settle();
+}
+// The "图上标注" comparison overlay owns card clicks for the nodes it marks as
+// changed (`selectNode` in version-diff-ui.mjs): while it is on, such a card
+// opens the comparison row instead of the feature detail. The checks below are
+// about the detail reading, so they switch the overlay off on the page they
+// drive; the overlay itself is neither asserted nor exercised here (it has its
+// own suite, tests/browser-version-diff.mjs).
+async function annotationOff() {
+  await page.evaluate(`(()=>{const toggle=document.querySelector('#version-diff-enabled');if(toggle&&toggle.checked){toggle.checked=false;toggle.dispatchEvent(new Event('change',{bubbles:true}))}})()`);
   await settle();
 }
 async function check(name, run) {
@@ -279,6 +302,7 @@ try {
   await check('untrusted checkpoint text stays text in cards, planning detail and the right panel', async()=>{
     const cardText = await page.evaluate(`document.querySelector(${q(card)}).textContent`);
     assert.match(cardText, /当前下一步：/);
+    await annotationOff();
     await page.click(`.graph-node[data-node-id=${q(featureNode)}] .graph-node-select`);
     await page.waitFor('document.querySelector("#review-panel-body [data-testid=feature-progress-detail]")');
     const text = await page.evaluate('document.querySelector("#review-panel-body [data-testid=feature-progress-detail]").textContent');
@@ -298,7 +322,7 @@ try {
     const draftKey = await page.evaluate('Object.keys(sessionStorage).find((key)=>key.includes("draft"))||""');
     assert.ok(draftKey, 'draft stays in sessionStorage');
     assert.equal(await page.evaluate('Object.keys(localStorage).length'), 0);
-    await version(0);
+    await version(0, 2);
     assert.equal(await page.evaluate('document.querySelector("#graph-time").dataset.version'), '2');
     assert.match(await page.evaluate('document.querySelector("#graph-time-label").textContent'), /历史 · 只读 · v2/);
     assert.equal(await page.evaluate(`document.querySelectorAll('.graph-node[data-node-id=${q(featureNode)}] .graph-node-progress').length`), 2);
@@ -307,6 +331,7 @@ try {
     // still unchanged, so no needs-review prefix may leak in from the present.
     const historicalChip = await page.evaluate(`(()=>{const el=document.querySelector('.graph-node[data-node-id=${q(featureNode)}] [data-testid="graph-node-delivery"]');return el?{text:el.textContent,delivery:el.dataset.delivery,needsReview:el.dataset.needsReview}:null})()`);
     assert.deepEqual(historicalChip, {text:'待验证', delivery:'awaiting_verification', needsReview:'false'});
+    await annotationOff();
     await page.click(`.graph-node[data-node-id=${q(featureNode)}] .graph-node-select`);
     await page.waitFor('document.querySelector("#history-panel [data-testid=feature-progress-detail]")');
     const historical = await page.evaluate('document.querySelector("#history-panel").textContent');
@@ -336,6 +361,7 @@ try {
     await page.evaluate(`window.__featureFetch=window.fetch;window.fetch=async(...args)=>{const response=await window.__featureFetch(...args);if(String(args[0])!=='/api/state')return response;const body=await response.json();body.state.stateVersion=body.currentStateVersion=body.state.stateVersion+1;body.fileDigest=body.currentDigest='sha256:'+'c'.repeat(64);return new Response(JSON.stringify(body),{headers:{'Content-Type':'application/json'}})}`);
     await page.evaluate('window.dispatchEvent(new Event("focus"))');
     await page.waitFor('document.querySelector("#review-version").textContent==="4"');
+    await annotationOff();
     await page.click(`.graph-node[data-node-id=${q(featureNode)}] .graph-node-select`);
     await page.waitFor('document.querySelector("#review-panel-body [data-testid=feature-progress-detail]")');
     const text = await page.evaluate('document.querySelector("#review-panel-body [data-testid=feature-progress-detail]").textContent');
@@ -415,6 +441,9 @@ try {
     const emptyBadge = await page.evaluate(`(()=>{const el=document.querySelector('#intent-list .intent-node[data-node-id=${q(emptyNode)}] [data-testid="node-feature-delivery"]');return {text:el.textContent,delivery:el.dataset.delivery,needsReview:el.dataset.needsReview}})()`);
     assert.deepEqual(emptyBadge,{text:'交付：状态待补充',delivery:'unknown',needsReview:'false'});
     // Node-panel filtered redraw keeps the badge for the selected node only.
+    // The list button selects through the graph, so the comparison overlay can
+    // own it exactly like a card click (see annotationOff).
+    await annotationOff();
     await page.click(`#intent-list .intent-node[data-node-id=${q(featureNode)}] [data-testid="open-node"]`);
     await page.waitFor('document.querySelector("#review-panel-body .panel-directory [data-testid=node-feature-delivery]")');
     const filtered = await page.evaluate(`(()=>{const el=document.querySelector('#review-panel-body .panel-directory [data-testid="node-feature-delivery"]');return {text:el.textContent,delivery:el.dataset.delivery,nodes:document.querySelectorAll('#review-panel-body .panel-directory [data-testid="intent-node"]').length}})()`);
@@ -429,7 +458,7 @@ try {
     await page.navigate(service.url);
     await page.waitFor(graphApi);
     await settle();
-    await version(0);
+    await version(0, 2);
     assert.equal(await page.evaluate('document.querySelector("#review-current").hidden'),true);
     await page.click('#graph-time-now');
     await settle();
@@ -446,6 +475,7 @@ try {
     // The live text badge agrees with the graph chip.
     const textBadge = await page.evaluate(`(()=>{const el=document.querySelector('#intent-list .intent-node[data-node-id=${q(featureNode)}] [data-testid="node-feature-delivery"]');return {text:el.textContent,delivery:el.dataset.delivery,needsReview:el.dataset.needsReview}})()`);
     assert.deepEqual(textBadge,{text:'交付：已完成',delivery:'completed',needsReview:'false'});
+    await annotationOff();
     await page.click(`.graph-node[data-node-id=${q(featureNode)}] .graph-node-select`);
     await page.waitFor('document.querySelector("#review-panel-body [data-testid=feature-progress-detail]")');
     const delivery = await page.evaluate(`(()=>{const el=document.querySelector('#review-panel-body [data-testid="feature-delivery-status"]');return {text:el.textContent,delivery:el.dataset.delivery,needsReview:el.dataset.needsReview,badge:el.querySelector('[data-testid="feature-delivery-badge"]').textContent}})()`);
@@ -459,9 +489,10 @@ try {
     assert.equal(await page.evaluate('Boolean(window.__deliveryXss)'),false);
     assert.equal(await page.evaluate('document.querySelectorAll("#review-panel-body img,#review-panel-body svg,#review-panel-body script,#review-panel-body iframe").length'),0);
     // Old history: the v2 tail still derives 待验证 from its own remaining items.
-    await version(0);
+    await version(0, 2);
     const historicalChip = await page.evaluate(`(()=>{const el=document.querySelector('.graph-node[data-node-id=${q(featureNode)}] [data-testid="graph-node-delivery"]');return {text:el.textContent,delivery:el.dataset.delivery,needsReview:el.dataset.needsReview}})()`);
     assert.deepEqual(historicalChip,{text:'待验证',delivery:'awaiting_verification',needsReview:'false'});
+    await annotationOff();
     await page.click(`.graph-node[data-node-id=${q(featureNode)}] .graph-node-select`);
     await page.waitFor('document.querySelector("#history-panel [data-testid=feature-progress-detail]")');
     const historicalDelivery = await page.evaluate(`(()=>{const el=document.querySelector('#history-panel [data-testid="feature-delivery-status"]');return {text:el.textContent,delivery:el.dataset.delivery,needsReview:el.dataset.needsReview}})()`);

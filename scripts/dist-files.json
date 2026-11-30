@@ -147,6 +147,7 @@
     "tests/schema.test.mjs",
     "tests/state-store.test.mjs",
     "tests/snapshot-diff.test.mjs",
+    "tests/snapshot-status-layout.test.mjs",
     "tests/timeline.test.mjs",
     "tests/store-fixtures.mjs",
     "tests/store-lock-holder.mjs",

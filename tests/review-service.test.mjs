@@ -1001,6 +1001,91 @@ test('body limits cover Content-Length, chunked, gzip, invalid UTF-8, slow bodie
   assert.equal(JSON.parse(slow.text).code, 'request_timeout');
 });
 
+test('clientError maps timeouts/overflows to 408/431, keeps malformed requests as 400 and tears down the socket', async (t) => {
+  const context = await startReal(makeState(), {
+    serviceOptions: {
+      headersTimeoutMs: 250,
+      requestTimeoutMs: 500,
+      keepAliveTimeoutMs: 250,
+    },
+  });
+  t.after(() => cleanup(context));
+  const { service } = context;
+
+  const sendRaw = (onConnect) =>
+    new Promise((resolve, reject) => {
+      const socket = net.connect({ host: '127.0.0.1', port: service.port });
+      const chunks = [];
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('raw clientError test timed out'));
+      }, 4000);
+      socket.on('connect', () => onConnect(socket));
+      socket.on('data', (chunk) => chunks.push(chunk));
+      const finish = () => {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve(parseRawResponse(Buffer.concat(chunks)));
+      };
+      socket.on('end', finish);
+      socket.on('close', finish);
+      socket.on('error', finish);
+    });
+
+  // Idle connection sending zero bytes (e.g. browser speculative preconnect)
+  const idleZeroBytes = await sendRaw(() => {});
+  assert.equal(idleZeroBytes.status, 408);
+
+  // Incomplete headers also emit ERR_HTTP_REQUEST_TIMEOUT -> 408
+  const timedOutHeaders = await sendRaw((socket) => {
+    socket.write('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n');
+  });
+  assert.equal(timedOutHeaders.status, 408);
+
+  // Header overflow -> 431
+  const headerOverflow = await sendRaw((socket) => {
+    socket.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${service.port}\r\nX-Pad: ${'a'.repeat(32768)}\r\n\r\n`);
+  });
+  assert.equal(headerOverflow.status, 431);
+
+  const malformed = await sendRaw((socket) => {
+    socket.write('BAD_REQUEST_LINE\r\n\r\n');
+  });
+  assert.equal(malformed.status, 400);
+
+  // Once 408 is received, a late request sent on the same socket cannot get 200
+  const lateWriteAfter408 = await new Promise((resolve, reject) => {
+    const socket = net.connect({ host: '127.0.0.1', port: service.port });
+    const chunks = [];
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('late write test timed out'));
+    }, 5000);
+    let saw408 = false;
+    socket.on('data', (chunk) => {
+      chunks.push(chunk);
+      if (!saw408 && Buffer.concat(chunks).toString('utf8').includes('408 Request Timeout')) {
+        saw408 = true;
+        try {
+          socket.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${service.port}\r\nConnection: close\r\n\r\n`);
+        } catch {
+          // Already closed cleanly.
+        }
+      }
+    });
+    const finish = () => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    socket.on('end', finish);
+    socket.on('close', finish);
+    socket.on('error', finish);
+  });
+  assert.match(lateWriteAfter408, /^HTTP\/1\.1 408 Request Timeout\r\n/);
+  assert.equal(lateWriteAfter408.includes('200 OK'), false);
+});
+
 test('strict request validation rejects unknown fields, forged IDs and confirm inline text', async (t) => {
   const context = await startReal(makeState());
   t.after(() => cleanup(context));

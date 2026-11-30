@@ -314,7 +314,11 @@ test('stop handling covers store read-only reasons and disables the workbench', 
   }
   assert.match(source, /function markReadOnly\(reason\)/);
   assert.match(source, /current\.writable = false/);
-  assert.match(source, /updateHeader\(\);\s*renderDirectoryHosts\(\);\s*updateSubmitEnabled\(\);/);
+  // A stop must never rebuild the work editor (it disables it in place whatever the
+  // source/timing), while still refreshing the header, directories (skipping the
+  // work panel) and submit affordances.
+  assert.match(source, /if \(workView\) disableWorkEditorInPlace\(/);
+  assert.match(source, /updateHeader\(\);\s*renderDirectoryHosts\(\{ workPanel: false \}\);\s*updateSubmitEnabled\(\);/);
   assert.match(source, /本地草稿/);
 });
 

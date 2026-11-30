@@ -39,7 +39,7 @@ async function clickNative(selector){
   const point=await page.evaluate(`(()=>{const r=document.querySelector(${q(selector)}).getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
   for(const type of ['mousePressed','mouseReleased'])await page.send('Input.dispatchMouseEvent',{type,...point,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});await settle();
 }
-async function version(index){await page.evaluate(`document.querySelector('#graph-time-range').value=${q(String(index))};document.querySelector('#graph-time-range').dispatchEvent(new Event('input'))`);await page.waitFor('document.querySelector("#graph-time").getAttribute("aria-busy")==="false"');await settle();}
+async function version(index){await page.evaluate(`document.querySelector('#graph-time-range').value=${q(String(index))};document.querySelector('#graph-time-range').dispatchEvent(new Event('input'))`);await page.waitFor('document.querySelector("#graph-time").dataset.status==="idle"');await settle();}
 async function check(name,run){
   try{await open();await run();records.push({name,passed:true});console.log('ROADMAP_PASS '+name);}
   catch(error){records.push({name,passed:false,error:error.message,stack:error.stack});await page.screenshot(join(directory,'failure-'+records.length+'.png')).catch(()=>{});console.error('ROADMAP_FAIL '+name+': '+error.stack);}

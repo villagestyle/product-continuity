@@ -23,9 +23,13 @@ export const timelineStyles = `
 .continuity-fullscreen-host .review-main{display:flex;flex-direction:column}.continuity-fullscreen-host #graph-view{flex:1;min-height:280px;height:auto}.continuity-fullscreen-host .graph-board--timeline .graph-stage{flex:1;min-height:240px;height:auto}
 .continuity-fullscreen-host .graph-stage>.timeline{min-height:44px}.continuity-fullscreen-host .timeline>summary{min-height:44px;padding:.4rem .65rem}
 .graph-time{flex:none;padding:.45rem .85rem;background:var(--surface);border-top:1px solid var(--line);min-width:0}
-.graph-time-head,.graph-time-controls{display:flex;align-items:center;gap:.4rem;min-width:0}.graph-time-head{justify-content:space-between;font-size:.78rem}.graph-time-head label{font-weight:600}.graph-time-head output{color:var(--blue);font-variant-numeric:tabular-nums;text-align:right}
+.graph-time-head,.graph-time-controls{display:flex;align-items:center;gap:.4rem;min-width:0}.graph-time-head{justify-content:space-between;font-size:.78rem}.graph-time-head label{font-weight:600}.graph-time-head output{color:var(--blue);font-variant-numeric:tabular-nums;text-align:right;min-width:0}
 .graph-time-controls input[type=range]{flex:1;min-width:60px;min-height:44px;padding:0;border:0;accent-color:var(--blue)}.graph-time-controls button{font-size:.76rem;min-height:44px;padding:.3rem .5rem;white-space:nowrap}
-.graph-time-note{font-size:.72rem;color:var(--muted);margin:0;line-height:1.5}.graph-time[data-mode=history]{background:var(--blue-soft)}
+/* The note reserves two lines of its own line box, so the dock does not start out
+   shorter than an ordinary sentence. It is never capped or clipped: the gap
+   warning, an unverifiable version and a warning can each need a third line and
+   must stay fully readable, even if the dock then grows by that line. */
+.graph-time-note{font-size:.72rem;color:var(--muted);margin:0;line-height:1.5;min-height:3em}.graph-time[data-mode=history]{background:var(--blue-soft)}
 .history-panel{padding:1rem;overflow-wrap:anywhere}.history-panel h3{font-size:1rem;margin:.6rem 0}.history-panel h4{margin:.7rem 0 .3rem}.history-panel pre{white-space:pre-wrap;font-size:.75rem;overflow-wrap:anywhere}.history-panel .intent-list{padding-left:1.2rem}
 .history-panel-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem}.history-panel .badge{color:var(--blue);background:var(--blue-soft)}
 .version-diff-bar{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;border-top:1px solid var(--line);padding:.25rem .65rem;font-size:.74rem;background:var(--surface)}.version-diff-bar label{display:flex;align-items:center;gap:.25rem;min-height:44px;white-space:nowrap}.version-diff-bar input{min-height:0;width:16px;height:16px;accent-color:var(--green)}.version-diff-bar button{font-size:.74rem;padding:.25rem .4rem;min-height:44px}#version-diff-summary{flex:1;text-align:left;min-width:160px;color:var(--blue)}
@@ -39,7 +43,7 @@ export function renderGraphTimeShell() {
   return `<section id="graph-time" class="graph-time" aria-label="图谱时间回溯" data-mode="current">
     <div class="graph-time-head"><label for="graph-time-range">图谱时间轴</label><output id="graph-time-label" for="graph-time-range">现在</output></div>
     <div class="graph-time-controls"><button type="button" id="graph-time-previous" aria-label="上一个可核验版本" disabled>上一版</button><input id="graph-time-range" type="range" min="0" max="0" value="0" step="1" aria-describedby="graph-time-note" disabled><button type="button" id="graph-time-next" aria-label="下一个可核验版本" disabled>下一版</button><button type="button" id="graph-time-now" disabled>回到现在</button></div>
-    <p id="graph-time-note" class="graph-time-note" role="status" aria-live="polite">正在读取可核验版本；拖动只切换查看，不恢复主状态。</p>
+    <p id="graph-time-note" class="graph-time-note" role="status" aria-live="polite" aria-labelledby="graph-time-range">正在读取可核验版本；拖动只切换查看，不恢复主状态。</p>
     <div id="version-diff-bar" class="version-diff-bar" aria-label="版本差异" hidden></div>
   </section>`;
 }
@@ -60,26 +64,58 @@ export function initializeGraphTime(bootstrap, hooks = {}) {
     range.max = String(Math.max(0,samples.length - 1)); range.value = String(index); range.disabled = samples.length < 2;
     const isNow = !sample || key(sample) === 'now';
     host.dataset.mode = isNow ? 'current' : 'history'; host.dataset.version = sample ? String(sample.stateVersion) : '';
-    host.setAttribute('aria-busy',String(loading));
+    // The axis reports "a read is in flight" without going busy itself: the
+    // slider and its buttons stay operable while the target is being verified.
+    host.dataset.status = loading ? 'loading' : 'idle';
     query('label').textContent = sample ? `${isNow ? '现在' : '历史 · 只读'} · v${sample.stateVersion} · ${timeText(sample)}${loading ? ' · 读取中' : ''}` : '现在';
     range.setAttribute('aria-valuetext',query('label').textContent);
     query('previous').disabled = index === 0 || samples.length < 2;
     query('next').disabled = index >= samples.length - 1;
     query('now').disabled = isNow;
-    query('note').textContent = message || (samples.length < 2 ? '目前只有当前快照，暂无可回溯的历史树；不从当前状态倒推历史。' : `按版本顺序逐点回溯，刻度不代表等长时间；拖动、点按或方向键切换。${sample?.gapBefore ? '此版本前有缺口，中间的树未保存；' : ''}${warning}历史只读，不回滚主状态。`);
+    // While a read is in flight the canvas may still show the last verified
+    // tree, which is NOT the requested target. Name both explicitly so a screen
+    // reader hears which version is on the canvas and which is being read,
+    // instead of announcing a single "busy for everything" state. The idle copy
+    // below is not a shortened version of this one: it states the axis rule and
+    // leaves the version naming to the axis label, and neither copy is clipped
+    // to fit the dock (the note may take one more line; see the note's CSS).
+    let loadingNote = '';
+    if (loading) {
+      let shown = null;
+      try { shown = hooks.snapshotInfo?.() || null; } catch { shown = null; }
+      const target = sample ? `v${sample.stateVersion}` : '所选版本';
+      loadingNote = shown
+        ? `正在核验 ${target}；画布暂留${shown.label || '上一幅已核验图谱'}（不是目标版本），操作已停用。`
+        : `正在核验 ${target}；画布暂无已核验的树，读取完成前不显示其它版本。`;
+    }
+    query('note').textContent = message || loadingNote || (samples.length < 2 ? '目前只有当前快照，暂无可回溯的历史树；不从当前状态倒推历史。' : `按版本逐点回溯，刻度不代表等长时间；可拖动、点按或用方向键。历史只读，不回滚主状态。${sample?.gapBefore ? '此版本前有缺口，中间的树未保存；' : ''}${warning}`);
   }
-  async function choose(index) {
+  // `options.snapshotTransition` animates the step back to Now. Axis/previous/next
+  // navigation asks for it, so scrubbing out of history onto Now is a version-to-
+  // version motion rather than an instant full-tree swap. The explicit "now"
+  // action (the button and the exported `showCurrent`) passes nothing: it keeps
+  // its contract of restoring Now immediately with no motion.
+  async function choose(index, force = false, options = {}) {
     const sample = samples[index];
     if (!sample) return;
     const next = key(sample);
-    if (next === selected) return;
-    if (hooks.canNavigate?.() === false) { render('当前请求尚未结束，请稍后再回溯。'); return; }
+    if (next === selected && !force) return;
+    // Returning to Now is always allowed: a guard that blocks the *first* entry
+    // into history (busy/pending/work save) must never trap the reader inside
+    // history. Only leaving Now for a historical point is gated by canNavigate.
+    const returningToNow = next === 'now';
+    if (!returningToNow && hooks.canNavigate?.() === false) { render('当前请求尚未结束，请稍后再回溯。'); return; }
     const token = ++sequence;
     controller?.abort(); controller = null;
+    // Leaving a historical tree for Now is the only return that can animate; a
+    // no-op or a revalidate at Now never asks for a transition.
+    const leavingHistory = returningToNow && Boolean(selected && selected !== 'now');
     selected = next; loading = false;
-    if (next === 'now') { hooks.showCurrent?.(); render(); hooks.compare?.(sample,samples[index-1] || samples[index+1],null); return; }
-    // Hide the previous tree while loading, so its nodes can never be mistaken
-    // for the requested version. Invalidate async work even when returning now.
+    if (returningToNow) { hooks.showCurrent?.({ snapshotTransition: options.snapshotTransition === true && leavingHistory }); render(); hooks.compare?.(sample,samples[index-1] || samples[index+1],null); return; }
+    // The previous verified tree stays visible only as a dimmed, labelled
+    // transitional preview; its nodes are marked "not the target" until the
+    // requested version verifies. Async work is invalidated even when
+    // returning to Now, so a late read can never paint over a newer choice.
     loading = true; controller = new AbortController();
     hooks.showLoading?.(sample); render();
     try {
@@ -94,9 +130,9 @@ export function initializeGraphTime(bootstrap, hooks = {}) {
       render('该版本缺失或无法核验，画布不显示其它版本冒充；请刷新版本或回到现在。');
     }
   }
-  range.addEventListener('input',() => { void choose(Number(range.value)); });
-  query('previous').addEventListener('click',() => { void choose(Number(range.value) - 1); });
-  query('next').addEventListener('click',() => { void choose(Number(range.value) + 1); });
+  range.addEventListener('input',() => { void choose(Number(range.value), false, {snapshotTransition:true}); });
+  query('previous').addEventListener('click',() => { void choose(Number(range.value) - 1, false, {snapshotTransition:true}); });
+  query('next').addEventListener('click',() => { void choose(Number(range.value) + 1, false, {snapshotTransition:true}); });
   query('now').addEventListener('click',() => { void choose(samples.findIndex((sample) => key(sample) === 'now')); });
   function update(state, history) {
     const wasHistorical = selected && selected !== 'now';
@@ -108,10 +144,14 @@ export function initializeGraphTime(bootstrap, hooks = {}) {
     if (wasHistorical) {
       // A refresh revalidates the exact displayed snapshot, even if its entry
       // remains advertised. It may have been removed/tampered with since read.
+      // Keep `selected` pointing at the historical point throughout: nulling it
+      // before the revalidate `choose` can let a later guard rejection leave the
+      // axis on Now while the panel still shows History. The revalidate `choose`
+      // is a same-point re-read; if its guard declines, `selected` still matches
+      // what the panel displays.
       const wanted = selected;
-      selected = null;
       const index = samples.findIndex((sample) => key(sample) === wanted);
-      if (index >= 0) { void choose(index); return; }
+      if (index >= 0) { selected = wanted; void choose(index, true); return; }
       if (previousSample) {
         samples.push({...previousSample,source:'missing'});
         samples.sort((a,b) => a.stateVersion - b.stateVersion);
@@ -127,6 +167,8 @@ export function initializeGraphTime(bootstrap, hooks = {}) {
     hooks.compare?.(samples[index],samples[index-1] || samples[index+1],null);
   }
   update(bootstrap.state, bootstrap.timelineHistory);
+  // The exported "return to Now" action restores Now immediately, with no
+  // snapshot transition, matching its button contract.
   return {update, showCurrent() { const index=samples.findIndex((sample) => key(sample)==='now'); return choose(index); }};
 }
 

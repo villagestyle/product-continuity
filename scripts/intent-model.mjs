@@ -1226,3 +1226,30 @@ export function validateIntentInvariants(state) {
 export function __internalCollectTerminalClaimIds(nodeClaims, claims) {
   return collectTerminalClaimIds(asArray(nodeClaims), byId(claims));
 }
+
+/**
+ * Serialise a fixed, dependency-complete browser bundle for the canonical node
+ * intent summary.
+ *
+ * The review page's static map and its live projection must derive a node's
+ * status from the *same* rules the server uses. Copying `deriveNodeIntentSummary`
+ * into the browser a second time would let the two drift; instead the exact
+ * function (and the private helpers it closes over) travel as source and
+ * evaluate to an object exposing `deriveNodeIntentSummary` and
+ * `INTENT_NODE_KINDS`. The returned string contains no state, secrets or Node
+ * imports, so it is safe to inline into a nonce-guarded page script.
+ *
+ * @returns {string} an expression that evaluates to
+ *   `{ INTENT_NODE_KINDS, deriveNodeIntentSummary }`
+ */
+export function getNodeIntentSummaryBrowserSource() {
+  const constants = [['INTENT_NODE_KINDS', INTENT_NODE_KINDS]];
+  const helpers = [isRecord, asArray, byId, collectTerminalClaimIds];
+  const api = [deriveNodeIntentSummary];
+  const lines = ['(function () {', '"use strict";'];
+  for (const [name, value] of constants) lines.push(`const ${name} = ${JSON.stringify(value)};`);
+  for (const fn of [...helpers, ...api]) lines.push(`const ${fn.name} = ${fn.toString()};`);
+  lines.push(`return { ${[...constants.map(([name]) => name), ...api.map((fn) => fn.name)].join(', ')} };`);
+  lines.push('})()');
+  return lines.join('\n');
+}

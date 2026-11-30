@@ -284,6 +284,18 @@ export function initializeReview(bootstrap, helpers) {
   };
   let panelTarget = null;
   let previewState = null;
+  let staleReviewBasis = false;
+  // A capture of the review target's real baseline (identity + version + digest)
+  // taken when the target was opened, so a stale-DOM write can be refused.
+  let reviewBasis = null;
+  // Monotonic count of history enter/leave transitions. Each state read captures
+  // it at request start (`historyVisitGeneration`) and compares at landing: if
+  // history was entered or left while the request was in flight — even a read that
+  // began at Now — the landing must not rebuild either editor, because the human
+  // protected that DOM by visiting history. The comparison is derived per request
+  // from local captures (never a shared "current read" variable), so two reads in
+  // flight cannot overwrite each other's state.
+  let historyVisitGeneration = 0;
   let activeDraftCapture = null;
   let formRevision = 0;
   let busy = false;
@@ -292,10 +304,8 @@ export function initializeReview(bootstrap, helpers) {
   let graphReady = false;
   let suppressGraphHook = false;
   let historySelection = null;
-  let currentGraphView = null;
   let graphTimeApi = null;
   let currentPanelScroll = 0;
-  let currentCrossLinks = true;
   let panelSeq = 0;
   let roadmapFilter = 'all';
   let roadmapIndexOpen = false;
@@ -383,7 +393,7 @@ export function initializeReview(bootstrap, helpers) {
   }
 
   function nodeAnchor(id) {
-    return 'node-' + Array.from(new TextEncoder().encode(id), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    return 'node-' + Array.from(new TextEncoder().encode(typeof id === 'string' ? id : ''), (byte) => byte.toString(16).padStart(2, '0')).join('');
   }
 
   // Precomputed fingerprints are only valid for the exact state they were
@@ -725,14 +735,51 @@ export function initializeReview(bootstrap, helpers) {
   }
 
   // The panel region is a single column: at most one of the review form, the
-  // roadmap panel and the work panel is visible, and this is the only place that
-  // decides between them after the first render.
+  // roadmap panel, the work panel, the comparison panel and the history panel is
+  // visible. This is the only place that decides between them after the first
+  // render, so entering and leaving history cannot accidentally reveal the
+  // review form underneath an open work editor (or vice versa). It only toggles
+  // `hidden`; it never rebuilds a panel, so the same DOM, inputs, selection and
+  // scroll are preserved across a historical visit and its return to Now.
   function syncPanelRegion() {
-    const host = doc.querySelector('#review-current');
-    if (!host) return;
-    if (workView) { host.hidden = true; return; }
-    if (roadmapPanel && !roadmapPanel.hidden) { host.hidden = true; return; }
-    host.hidden = Boolean(historySelection);
+    const current = doc.querySelector('#review-current');
+    const history = doc.querySelector('#history-panel');
+    if (!current) return;
+    const comparisonOpen = versionDiffApi?.isOpen?.() === true;
+    const roadmapOpen = Boolean(roadmapPanel && !roadmapPanel.hidden);
+    const workOpen = Boolean(workView);
+    if (historySelection) {
+      // History is exclusive: both editors step aside but keep their DOM and
+      // every in-progress form value. A verified historical snapshot may also
+      // open the read-only comparison detail; when it does, the comparison panel
+      // takes the single column and the history panel is hidden (its DOM and the
+      // selected node are preserved). Closing the comparison re-runs this sync,
+      // revealing the still-present history panel in place.
+      current.hidden = true;
+      if (workPanel) workPanel.hidden = true;
+      if (roadmapPanel) roadmapPanel.hidden = true;
+      if (history) history.hidden = comparisonOpen;
+      return;
+    }
+    // Not in history: at most one of roadmap / comparison / work editor / review
+    // form is visible. The roadmap and comparison panels take the single column
+    // when present; otherwise an open work editor; otherwise the review form.
+    // Hiding a panel here only toggles `hidden` — the work editor keeps its DOM,
+    // inputs, selection and scroll, so closing the comparison restores it intact.
+    if (history) history.hidden = true;
+    const takeover = roadmapOpen || comparisonOpen;
+    if (takeover) {
+      current.hidden = true;
+      if (workPanel) workPanel.hidden = true;
+      return;
+    }
+    if (workOpen) {
+      current.hidden = true;
+      if (workPanel) workPanel.hidden = false;
+      return;
+    }
+    if (workPanel) workPanel.hidden = true;
+    current.hidden = false;
   }
 
   function renderWorkPanel() {
@@ -1054,6 +1101,52 @@ export function initializeReview(bootstrap, helpers) {
     restoreWorkFocus();
   }
 
+  // In-place invalidation for a stale work preview after the state digest/version
+  // changed underneath it (item: a preview bound to the old version must never be
+  // saved against the new one). This never rebuilds the panel — the review form
+  // and the work editor keep their DOM, inputs, selection and caret. It only
+  // bumps the request sequence for a *preview* that could still be in flight, so
+  // a late preview response is discarded; a running save is left completely alone.
+  function invalidateWorkPreviewInPlace(reason) {
+    if (!workView) return;
+    const phase = workView.phase;
+    // A running save, its status read, or an unconfirmed ("unknown") receipt owns
+    // the operationId and the only copy of the write outcome. This function MUST
+    // NOT touch requestSeq, preview, operationId or the receipt in any of these
+    // phases: the in-flight save's `workRequestToken` uses the same requestSeq and
+    // its response is gated by `workRequestCurrent(token)`, so bumping the
+    // sequence here (a state refresh on window focus can run concurrently with a
+    // save) would make the real receipt fail that check — dropping the outcome and
+    // leaving the UI stuck on "saving". These phases cannot also have a preview
+    // request in flight, so there is nothing to invalidate: return untouched.
+    if (phase === 'saving' || phase === 'status' || phase === 'unknown') return;
+    const hadPreview = Boolean(workView.preview) || phase === 'previewReady';
+    const wasPreviewing = phase === 'previewing';
+    if (!hadPreview && !wasPreviewing) return;
+    // Safe to bump: only a preview is in flight here, and a stale preview must not
+    // attach to the new state.
+    workView.requestSeq = (Number(workView.requestSeq) || 0) + 1;
+    workView.preview = null;
+    workView.operationId = null;
+    if (phase === 'previewReady' || phase === 'previewing') workView.phase = 'idle';
+    workView.message = reason;
+    // Patch the existing DOM rather than re-rendering the form.
+    const preview = workPanelBody?.querySelector('[data-testid="current-work-diff"]');
+    if (preview) preview.remove();
+    const saveButton = workPanelBody?.querySelector('form[data-form="current-work"] [data-work-action="save"]');
+    if (saveButton) saveButton.hidden = true;
+    const previewButton = workPanelBody?.querySelector('form[data-form="current-work"] [data-work-action="preview"]');
+    if (previewButton) previewButton.disabled = false;
+    const phaseNode = workPanelBody?.querySelector('[data-testid="current-work-phase"], [data-work-testid="work-phase"]');
+    if (phaseNode) { phaseNode.textContent = workPhaseText(); phaseNode.dataset.phase = String(workView.phase ?? 'idle'); }
+    const messageNode = workPanelBody?.querySelector('[data-testid="current-work-message"]');
+    if (messageNode) messageNode.textContent = String(workView.message ?? '');
+    else if (workView.message) {
+      const meta = workPanelBody?.querySelector('form[data-form="current-work"]');
+      if (meta) meta.insertAdjacentHTML('afterend', `<p class="current-work-warning" data-testid="current-work-message">${String(workView.message).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])}</p>`);
+    }
+  }
+
   function restoreWorkFocus() {
     const form = workPanelBody?.querySelector('form[data-form="current-work"]');
     if (!form) return;
@@ -1086,6 +1179,7 @@ export function initializeReview(bootstrap, helpers) {
   }
 
   async function previewWorkSave() {
+    if (historySelection) return;
     if (!workView || workView.phase === 'previewing' || workView.phase === 'saving') return;
     const view = workView;
     let content;
@@ -1097,18 +1191,43 @@ export function initializeReview(bootstrap, helpers) {
       setWorkPhase('failed', '当前只读或已停写，不能生成预览。');
       return;
     }
+    // An existing saved work opened against an older projection: if the current
+    // state's work record differs (its currentRecordId changed), this panel
+    // describes an outdated predecessor and a preview/save would write against the
+    // wrong basis. A brand-new unsaved draft (workId === null) is not affected.
+    if (workView.workId !== null && workView.work) {
+      const latest = workProjectionFor(current.state, workView.workId);
+      if ((workView.work.currentRecordId ?? null) !== (latest?.currentRecordId ?? null)) {
+        setWorkPhase('failed', '这条已保存工作的记录已被其它写入更新：请关闭后重新打开该工作再预览／保存。');
+        return;
+      }
+    }
+    // The preview is generated against this exact baseline. It is recorded so
+    // both the async response check below and `saveWork` can verify the preview
+    // is still bound to the current version+digest — not just that the response
+    // itself echoes some version.
+    const basis = {stateVersion: current.stateVersion, digest: current.fileDigest};
     const token = workRequestToken(view);
     setWorkPhase('previewing');
     try {
       const data = await postJson('/api/current-work/preview', {
         projectId,
-        expectedStateVersion: current.stateVersion,
-        expectedDigest: current.fileDigest,
+        expectedStateVersion: basis.stateVersion,
+        expectedDigest: basis.digest,
         content,
       });
       // The panel may have been closed, or another work opened, while the
       // request was in flight: a preview of work A is never attached to B.
       if (!workRequestCurrent(token)) return;
+      // The baseline may also have moved while the request was in flight (a
+      // state refresh on focus). A preview built for the old baseline must not be
+      // shown as ready against the new one: treat it as stale and require a fresh
+      // preview. This checks the *request's own* basis, not merely whatever
+      // version the response happens to carry.
+      if (current.stateVersion !== basis.stateVersion || current.fileDigest !== basis.digest) {
+        setWorkPhase('idle', '状态已在预览生成期间变化：这份预览基于旧的保存状态，已作废；请重新生成预览。');
+        return;
+      }
       const preview = data.preview ?? data;
       view.preview = {
         operation: preview.operation ?? view.operation ?? 'adjust',
@@ -1119,6 +1238,7 @@ export function initializeReview(bootstrap, helpers) {
         diff: preview.diff ?? [],
         sidecarPlan: preview.sidecarPlan ?? [],
         notes: preview.notes ?? [],
+        basis,
       };
       view.operationId = view.operationId ?? null;
       setWorkPhase('previewReady', null);
@@ -1130,12 +1250,39 @@ export function initializeReview(bootstrap, helpers) {
   }
 
   async function saveWork() {
+    if (historySelection) return;
     if (!workView || !workView.preview) return;
     if (workView.phase === 'saving') return;
+    // Never start a new write while writes are stopped (an unverified prior save
+    // or a read-only session): a status read/receipt is not lost, but a *new*
+    // save must not be sent.
+    if (writeBlocked || !current.writable) {
+      setWorkPhase('failed', '当前只读或已停写：不发送新的保存；请处理后重新生成预览。');
+      return;
+    }
     const view = workView;
     const preview = view.preview;
+    // An existing saved work whose current record moved since it was opened would
+    // save against an outdated predecessor; require re-open. A new draft is exempt.
+    if (view.workId !== null && view.work) {
+      const latest = workProjectionFor(current.state, view.workId);
+      if ((view.work.currentRecordId ?? null) !== (latest?.currentRecordId ?? null)) {
+        setWorkPhase('failed', '这条已保存工作的记录已被其它写入更新：请关闭后重新打开该工作再保存。');
+        return;
+      }
+    }
     if (!preview.previewId || !preview.previewContentDigest) {
       setWorkPhase('failed', '预览句柄或预览摘要缺失：请重新生成预览。');
+      return;
+    }
+    // A preview is bound to the baseline it was generated against. If the state
+    // has moved on since, the preview no longer reflects the current state:
+    // refuse to save it against the new baseline and require a fresh preview.
+    // (`invalidateWorkPreviewInPlace` already clears it on change; this closes a
+    // race where a refresh lands between that check and the click.)
+    if (preview.basis && (preview.basis.stateVersion !== current.stateVersion || preview.basis.digest !== current.fileDigest)) {
+      invalidateWorkPreviewInPlace('状态版本/摘要已在预览后变化：预览基于旧的保存状态，已停用；请重新生成预览后再保存。');
+      setWorkPhase('failed', '状态已在预览后变化：这份预览基于旧的保存状态，未保存。请重新生成预览。');
       return;
     }
     // One operationId per click intent: the same save (including a retry after an
@@ -1408,56 +1555,31 @@ export function initializeReview(bootstrap, helpers) {
     return host.innerHTML ? host : null;
   }
 
+  // One projection for the page's first render and every later read, including
+  // each historical snapshot: the canonical server-side builder travels into the
+  // browser, so a saved version is not re-interpreted by a second copy of the
+  // intent/status rules. `graphDataForState` and the injected `intentSummaryApi`
+  // (the canonical `deriveNodeIntentSummary` source) are the only projection
+  // path; there is no separate fallback that could drift from it.
   function graphDataFromState(state) {
-    const claims = asArray(state?.intentClaims);
-    const roadmapByNode = new Map(asArray(state?.roadmapItems)
-      .filter((item) => item && typeof item.nodeId === 'string')
-      .map((item) => [item.nodeId, item]));
-    const roadmapHorizonLabels = { now: 'Now', next: 'Next', later: 'Later', unplanned: '未排期' };
-    const roadmapStatusLabels = { idea: '想法', ready: '可开始', in_progress: '进行中', paused: '暂停', closed: '已关闭' };
-    const progressView = featureProgressViewFor(state);
-    const progressByNode = new Map(asArray(progressView?.features).map((feature) => [feature.nodeId, feature]));
-    const nodes = asArray(state?.nodes).map((node) => {
-      const nodeClaims = claims.filter((claim) => claim.nodeId === node.id);
-      const active = nodeClaims.filter((claim) => claim.status === 'candidate' || claim.status === 'confirmed');
-      const confirmed = active.filter((claim) => claim.status === 'confirmed').length;
-      const historical = nodeClaims.filter((claim) => claim.status === 'superseded' || claim.status === 'retired' || claim.status === 'dismissed');
-      let status = node.status;
-      if (['product_goal', 'user_group', 'user_task', 'capability', 'behavior_commitment', 'business_object'].includes(node.kind)) {
-        if (active.length) status = confirmed === active.length ? 'confirmed' : 'candidate';
-        else if (historical.some((claim) => claim.status === 'retired') || node.status === 'retired') status = 'retired';
-        else status = 'candidate';
-      }
-      const statusLabels = { candidate: '候选', confirmed: '已确认', observed: '已观察', unknown: '未知', retired: '已停止' };
-      const roadmap = node.kind === 'capability' ? roadmapByNode.get(node.id) : null;
-      const feature = node.kind === 'capability' ? progressByNode.get(node.id) : null;
-      const lines = feature && typeof helpers.featureProgressCardLines === 'function' ? helpers.featureProgressCardLines(feature) : null;
-      return {
-        id: node.id, label: node.label, kind: node.kind, status, description: node.description,
-        anchor: nodeAnchor(node.id),
-        kindLabel: labels.kind[node.kind] ?? node.kind,
-        statusLabel: statusLabels[status] ?? status,
-        roadmapLabel: roadmap ? `规划 ${roadmapHorizonLabels[roadmap.horizon] ?? roadmap.horizon} · ${roadmapStatusLabels[roadmap.status] ?? roadmap.status}` : undefined,
-        progressLine: lines?.line1,
-        progressNext: lines?.line2,
-        progressDetail: lines?.aria,
-        delivery: lines?.delivery ?? null,
-      };
-    });
-    return {
-      labels: bootstrap.graph?.labels ?? {},
-      nodes,
-      edges: asArray(state?.edges).map((edge) => ({
-        id: edge.id, from: edge.from, to: edge.to, kind: edge.kind,
-        label: bootstrap.graph?.edgeLabels?.[edge.kind] ?? edge.kind,
-      })),
-    };
+    const graphLabels = bootstrap.graph?.labels ?? {};
+    const edgeLabels = bootstrap.graph?.edgeLabels ?? {};
+    return helpers.graphDataForState(state, {
+      labels: graphLabels,
+      edgeLabels,
+      intentSummaryApi: helpers.intentSummaryApi,
+      nodeDisplayProjection: helpers.nodeDisplayProjection,
+      nodeDisplayText: helpers.nodeDisplayText,
+      featureProgressApi: helpers.featureProgressApi,
+      featureProgressCardLines: helpers.featureProgressCardLines,
+    }, featureProgressViewFor(state));
   }
 
   const graphApi = helpers.initializeGraph?.(bootstrap.graph, helpers.buildGraphLayout, {
     fitFloor: 1,
     arrange: true,
     storageKey: 'product-continuity:canvas:' + (bootstrap.projectId || 'default'),
+    snapshot: { key:JSON.stringify({version:current.stateVersion,digest:current.fileDigest}), label:`当前 · v${current.stateVersion}`, current:true },
     onSelect(nodeId) {
       if (!graphReady || suppressGraphHook) return;
       if (versionDiffApi?.selectNode(nodeId)) return;
@@ -1467,6 +1589,7 @@ export function initializeReview(bootstrap, helpers) {
     },
   });
   graphReady = true;
+  const currentSnapshotKey = () => JSON.stringify({version:current.stateVersion,digest:current.fileDigest});
   try { window.__productContinuityGraph = graphApi; } catch { /* Optional host handle. */ }
   const timelineApi = helpers.initializeTimeline?.(bootstrap, helpers, {
     openTarget(target, trigger) {
@@ -1486,13 +1609,40 @@ export function initializeReview(bootstrap, helpers) {
     },
     async refresh() {
       // Read/update the timeline without restoring the panel or rebuilding the
-      // editor. A changed digest still invalidates any stale preview normally.
+      // editor. A changed digest still invalidates any stale preview normally. Like
+      // `refreshState`, it captures the history visit per request: a read that began
+      // during history, or that spans an enter/leave of history, must land without
+      // rebuilding the preserved editor.
       if (busy) throw new Error('当前请求尚未结束');
-      try { await fetchState(); }
-      catch (error) { handleError(error); throw error; }
+      // Capture start state per request; decide `preserveEditors` from these locals
+      // *after* the GET resolves (at landing), not before the `await` — otherwise a
+      // read that began at Now but saw history entered/left while awaiting would
+      // wrongly rebuild the preserved work editor. No shared "current read" variable.
+      const startedInHistory = Boolean(historySelection);
+      const generation = historyVisitGeneration;
+      try {
+        const body = await readServerState();
+        applyServerState(body, {
+          workPanel: startedInHistory ? false : undefined,
+          preserveEditors: shouldPreserveEditors(startedInHistory, generation),
+        });
+      } catch (error) {
+        handleError(error);
+        throw error;
+      }
     },
   });
 
+  // Each read is a fresh full GET of one snapshot and re-verifies its own
+  // identity (sample version/digest, state version, project, stateIdentity and
+  // read-only/writable) — never trusting a cached or closest version. The timeline
+  // caller re-checks the same identity fields after this returns; the two checks
+  // are intentionally identical (exact version+digest), so they cannot conflict —
+  // this one guards the HTTP boundary, the caller guards against a mismatched
+  // bootstrap. A stale response (the reader aborted or chose another point) is
+  // dropped by the caller's sequence/signal guard, and a stale 403 must not raise a
+  // global error over the newer selection: we only surface a 403 when this exact
+  // read is live.
   async function loadVersionSnapshot(sample, signal) {
     const params = new URLSearchParams({version:String(sample.stateVersion),digest:sample.digest});
     try {
@@ -1508,34 +1658,61 @@ export function initializeReview(bootstrap, helpers) {
         || body.stateIdentity !== stateIdentity || body.writable !== false) throw new Error('历史快照身份不匹配');
       return body;
     } catch (error) {
-      if (error.name !== 'AbortError' && error.status === 403) handleError(error);
+      // A superseded read (aborted) or any non-403 failure is handled by the
+      // caller; only a live 403 warrants the global alert path.
+      if (error.name !== 'AbortError' && error.status === 403 && signal?.aborted !== true) handleError(error);
       throw error;
     }
   }
   versionDiffApi = helpers.initializeVersionDiff?.(helpers, {
-    canOpen() {return !busy;},
+    // A verified historical snapshot is also a legitimate context for the
+    // read-only comparison detail, so opening it is allowed there; only a write
+    // in flight, a history read that has not verified, or a missing/failed
+    // snapshot block opening, because none of them has a stable pair to describe.
+    canOpen() {
+      if (pending || busy) return false;
+      if (!historySelection) return true;
+      return Boolean(historySelection.state) && historySelection.loading !== true;
+    },
     current() {return {state:current.state,fileDigest:current.fileDigest};},
     loadSnapshot:loadVersionSnapshot,
     graphData:graphDataFromState,
+    // A comparison is an overlay on top of whatever exact version the canvas
+    // already shows; it never repaints or switches that version. A null always
+    // clears the overlay. A non-null overlay from a quick compare is only
+    // dropped while the target is still unverified (a historical read in flight
+    // or no verified tree yet); a scrub transition is NOT a reason to drop it —
+    // the graph owns coexistence and applies the overlay once it settles.
     paint(graph) {
-      if (historySelection && !historySelection.state) return;
-      graphApi?.refresh(graph || graphDataFromState(historySelection?.state || current.state),{updateUrl:!historySelection,stable:true});
+      if (!graph) { graphApi?.setComparison?.(null); return; }
+      if (historySelection && (historySelection.loading || !historySelection.state)) return;
+      graphApi?.setComparison?.(graph);
     },
     openPanel() {
-      if (busy) return;
+      // Mid-write the form must not be re-captured, but the comparison panel still
+      // owns the single column: keep visibility consistent rather than leaving the
+      // review form showing behind the open panel.
+      if (busy) { syncPanelRegion(); return; }
       if (!historySelection) saveDraft();
-      doc.querySelector('#review-current').hidden=true;
-      doc.querySelector('#history-panel').hidden=true;
-      if(roadmapPanel)roadmapPanel.hidden=true;
+      // The comparison panel is its own region; syncPanelRegion hides the review
+      // form while it is open and restores it on close. The work editor keeps its
+      // DOM: opening a comparison never discards an unsaved work draft.
       panel.setAttribute('aria-label','版本差异只读详情');
       panel.removeAttribute('aria-labelledby');
+      syncPanelRegion();
     },
     closePanel() {
       panel.removeAttribute('aria-label');
-      doc.querySelector('#history-panel').hidden=!historySelection;
-      doc.querySelector('#review-current').hidden=Boolean(historySelection);
-      panel.setAttribute('aria-labelledby',historySelection?'history-panel-title':'review-panel-title');
-      if(!historySelection)renderCurrentRoadmapPanel();
+      syncPanelRegion();
+      // After the sync, name the region that is actually visible rather than a
+      // hidden one: history > work editor > roadmap panel > review form. This
+      // never hides the version-diff panel itself (that is owned where the
+      // comparison opens/closes); it only fixes the region's accessible name.
+      panel.setAttribute('aria-labelledby',
+        historySelection ? 'history-panel-title'
+          : workView ? 'current-work-panel-title'
+            : roadmapPanel && !roadmapPanel.hidden ? 'roadmap-panel-title'
+              : 'review-panel-title');
     },
     locate(ids) {
       suppressGraphHook=true;
@@ -1543,59 +1720,121 @@ export function initializeReview(bootstrap, helpers) {
     },
     inspect(id) {if(historySelection)showHistoryNode(id);else openNode(id);},
   });
+  // The axis moves between verified snapshots only. A comparison overlay is
+  // closed on entry. A scrub between two verified snapshots is the graph's own
+  // version-to-version motion (`showSnapshot` asks for `snapshotTransition:true`),
+  // while a neighbouring comparison is a separate quick overlay via
+  // `setComparison` — so a scrub and a comparison stay visibly different
+  // interactions even though both can animate.
   graphTimeApi = helpers.initializeGraphTime?.(bootstrap, {
-    canNavigate() { return !busy; },
+    // The axis note names both the currently shown (last verified, NOT the
+    // target) version and the requested one; it reads the canvas's own record of
+    // what it is displaying rather than duplicating that state here.
+    snapshotInfo() { return graphApi?.getSnapshotInfo?.() || null; },
+    // First entry into history is blocked only for an in-flight write that
+    // reading history could strand: a review submission, a pending reconciliation,
+    // a work save/preview/status, or an unconfirmed 'unknown' receipt that holds
+    // the only operationId. Returning to Now is always allowed (timeline-ui lets
+    // the Now branch bypass this), so a guard here never traps the reader inside
+    // history. `writeBlocked` is deliberately NOT a block for first entry: it only
+    // means a prior save's outcome is unverified, and read-only history viewing
+    // does not write, so it must not keep the user out.
+    canNavigate() {
+      if (busy || pending) return false;
+      if (workView && (workView.phase === 'previewing' || workView.phase === 'saving' || workView.phase === 'status' || workView.phase === 'unknown')) return false;
+      return true;
+    },
     loadSnapshot:loadVersionSnapshot,
     compare(sample,neighbor,result) {void versionDiffApi?.update(sample,neighbor,result);},
     showLoading(sample) {
       if (!historySelection) {
-        saveDraft(); currentGraphView = graphApi?.getViewState();
+        saveDraft();
         currentPanelScroll = panel.scrollTop;
-        currentCrossLinks = doc.querySelector('#graph-cross').checked;
       }
+      // Order matters: drop the stale comparison, then mark the canvas as
+      // reading before any panel/visibility change, so no click lands on an
+      // unlocked edge of the old graph.
       versionDiffApi?.close();
       historySelection = {sample,state:null,loading:true};
+      historyVisitGeneration += 1;
       versionDiffApi?.unavailable();
+      graphApi?.setComparison?.(null);
+      graphApi?.setSnapshotLoading?.(sample);
       setHistoryVisibility(true);
-      if (roadmapPanel) roadmapPanel.hidden = true;
-      doc.querySelector('#review-current').hidden = true;
-      doc.querySelector('#history-panel').hidden = false;
+      // syncPanelRegion hides both the review form and an open work editor while
+      // keeping their DOM/inputs, and reveals the history panel.
+      syncPanelRegion();
       panel.setAttribute('aria-labelledby','history-panel-title');
-      graphApi?.refresh(graphDataFromState(null),{updateUrl:false,stable:true});
-      showHistoryNode(null, '正在读取完整快照；当前草稿已保留，尚未显示历史树。');
+      const info = graphApi?.getSnapshotInfo?.() || null;
+      const shown = info?.label || '上一幅已核验图谱';
+      const notTarget = info ? `画布暂留${shown}（不是目标版本 v${sample.stateVersion}），作为过渡预览并已停用操作。` : '画布暂无内容；目标版本 v' + sample.stateVersion + ' 读取完成前不显示任何树。';
+      showHistoryNode(null, `正在核验目标历史快照 v${sample.stateVersion}。${notTarget}草稿与编辑器保持不变。`);
       updateHeader(); updateSubmitEnabled();
     },
     showSnapshot(result) {
       historySelection = result;
       historyRoadmapItemId = null;
-      graphApi?.refresh(graphDataFromState(result.state),{updateUrl:false,stable:true,expand:true,selectedId:currentGraphView?.selectedId});
-      showHistoryNode(graphApi?.getViewState().selectedId);
+      graphApi?.setSnapshotLoading?.(null);
+      const key = JSON.stringify({version:result.state.stateVersion,digest:result.fileDigest});
+      // The scrub is the graph's own version-to-version motion, so the caller
+      // asks for it explicitly with `snapshotTransition:true`: shared cards keep
+      // their DOM and world position while added/changed cards animate and a
+      // removed card stays a non-real, inert copy. This is distinct from a quick
+      // comparison overlay, which travels through `setComparison`, not `refresh`.
+      graphApi?.refresh(graphDataFromState(result.state), {
+        updateUrl:false,
+        snapshotTransition:true,
+        snapshot:{key,label:`历史 · v${result.state.stateVersion}`,current:false},
+      });
+      const selected = graphApi?.getViewState?.()?.selectedId;
+      showHistoryNode(typeof selected === 'string' ? selected : null);
+      syncPanelRegion();
+      updateHeader(); updateSubmitEnabled();
     },
     showUnavailable(sample) {
       historySelection = {sample,state:null,loading:false};
+      // A comparison opened on a now-unverified snapshot has no stable pair;
+      // close it so the history panel (with its message and return-to-Now) is
+      // revealed rather than left hidden behind a stale comparison panel.
+      versionDiffApi?.close();
       versionDiffApi?.unavailable();
-      graphApi?.refresh(graphDataFromState(null),{updateUrl:false});
-      showHistoryNode(null,'历史版本缺失或无法核验，不显示其它树代替。可以重新选点或回到现在。');
+      graphApi?.setSnapshotLoading?.(null);
+      graphApi?.clearSnapshot?.();
+      showHistoryNode(null,'历史版本缺失或无法核验，画布已清空，不显示其它树代替。可以重新选点或回到现在。');
+      // A failed read still shows the history panel (with an explicit message
+      // and a return-to-Now control); the editors stay hidden but untouched.
+      syncPanelRegion();
+      updateHeader(); updateSubmitEnabled();
     },
-    showCurrent() {
-      // A focused historical node will be replaced by refresh(). Its focus
-      // restoration can auto-pan the newly restored current tree. Move focus
-      // to the persistent time axis first, without recentering or scrolling.
+    showCurrent(options) {
+      // A focused historical node will be replaced by the restored current
+      // tree. Move focus to the persistent time axis first, without
+      // recentering, scrolling, a form re-render or a URL write.
       if (doc.activeElement?.closest?.('#history-panel,#version-diff-panel,#graph-world [data-node-id]')) doc.querySelector('#graph-time-range')?.focus({preventScroll:true});
       historySelection = null;
+      historyVisitGeneration += 1;
+      graphApi?.setSnapshotLoading?.(null);
       versionDiffApi?.close();
+      graphApi?.setComparison?.(null);
       historyRoadmapItemId = null;
       setHistoryVisibility(false);
-      const crossLinks = doc.querySelector('#graph-cross');
-      crossLinks.checked = currentCrossLinks;
-      crossLinks.dispatchEvent(new Event('change'));
-      graphApi?.refresh(graphDataFromState(current.state),{updateUrl:true,view:currentGraphView});
-      currentGraphView = null;
-      doc.querySelector('#history-panel').hidden = true;
-      doc.querySelector('#review-current').hidden = false;
-      panel.setAttribute('aria-labelledby','review-panel-title');
+      // The caller decides motion: axis/previous/next navigation out of history
+      // asks for `{snapshotTransition:true}` so this is a version-to-version step,
+      // while the explicit "return to Now" action passes nothing and restores Now
+      // immediately. Either way the editors are restored in place below; only the
+      // canvas motion differs.
+      graphApi?.showCurrentSnapshot?.(options);
+      // Restore in place, without rebuilding any editor: the work editor (if it
+      // was open) keeps its DOM, inputs and selection, the roadmap panel keeps
+      // its content, otherwise the review form returns. syncPanelRegion is the
+      // only place that decides which region is visible now.
+      if (roadmapPanel && (currentRoadmapSelection || roadmapIndexOpen)) renderCurrentRoadmapPanel();
+      else syncPanelRegion();
+      panel.setAttribute('aria-labelledby',
+        workView ? 'current-work-panel-title'
+          : roadmapPanel && !roadmapPanel.hidden ? 'roadmap-panel-title'
+            : 'review-panel-title');
       panel.scrollTop = currentPanelScroll;
-      renderCurrentRoadmapPanel();
       renderRoadmapHosts();
       updateHeader(); updateSubmitEnabled();
       // A panel return button is removed from the focus tree in current mode.
@@ -1783,8 +2022,11 @@ export function initializeReview(bootstrap, helpers) {
     if (version) version.textContent = String(current.stateVersion ?? '');
     if (digest) digest.textContent = shortDigest(current.fileDigest);
     if (writable) {
-      writable.textContent = historySelection ? '历史浏览 · 只读' : current.writable ? '可写' : `只读：${readOnlyText(current.readOnlyReason)}`;
-      writable.dataset.writable = String(!historySelection && current.writable);
+      const effectivelyWritable = current.writable && !writeBlocked;
+      writable.textContent = historySelection ? '历史浏览 · 只读'
+        : writeBlocked ? `只读：${readOnlyText(current.readOnlyReason || '保存结果待核对，已停写')}`
+          : current.writable ? '可写' : `只读：${readOnlyText(current.readOnlyReason)}`;
+      writable.dataset.writable = String(!historySelection && effectivelyWritable);
     }
     if (view) view.textContent = viewStatusText(current.viewStatus);
     if (locationNode) locationNode.textContent = stateLocation || '未记录';
@@ -1793,7 +2035,7 @@ export function initializeReview(bootstrap, helpers) {
     if (header) {
       header.dataset.stateVersion = String(current.stateVersion);
       header.dataset.fileDigest = current.fileDigest;
-      header.dataset.writable = String(!historySelection && current.writable);
+      header.dataset.writable = String(!historySelection && current.writable && !writeBlocked);
     }
     if (renderViewButton) {
       const pendingView = viewStatusIsPending(current.viewStatus);
@@ -1805,9 +2047,67 @@ export function initializeReview(bootstrap, helpers) {
     writeBlocked = true;
     current.writable = false;
     current.readOnlyReason = reason || current.readOnlyReason || 'read_only';
+    // A stop-write must never rebuild the work editor, whatever the source or the
+    // timing: this can be reached from a late `/api/state` 403 that lands after the
+    // reader has already returned to Now (so `historySelection` is empty) or from a
+    // history `/api/snapshot` 403. Rebuilding would throw away the form element,
+    // inputs, selection and caret — and any typed draft. So the work editor, when
+    // open, is always disabled/refreshed in place here (`renderDirectoryHosts` is
+    // then told to skip its own work rebuild), independent of history. The status
+    // bar shows the stop-write state via `updateHeader` even though the GET reported
+    // `writable`.
+    if (workView) disableWorkEditorInPlace(current.readOnlyReason || '已停写');
     updateHeader();
-    renderDirectoryHosts();
+    renderDirectoryHosts({ workPanel: false });
     updateSubmitEnabled();
+  }
+
+  // Applies a read-only/stop-write writability change to an open work editor
+  // without rebuilding it: the form DOM, inputs, selection and scroll are kept.
+  // It disables the preview and save actions and states the reason, but never
+  // touches a save already in flight (its token/receipt stay untouched).
+  function disableWorkEditorInPlace(message) {
+    if (!workView) return;
+    const form = workPanelBody?.querySelector('form[data-form="current-work"]');
+    if (form) {
+      for (const control of form.querySelectorAll('button[data-work-action="preview"], button[data-work-action="save"]')) control.disabled = true;
+    }
+    // Drop any preview that can no longer be saved (it is a write basis); a
+    // running save/status/unknown receipt is left alone by the phase guard inside.
+    if (workView.phase && !['saving', 'status', 'unknown'].includes(workView.phase)) {
+      workView.preview = null;
+      workView.operationId = null;
+      if (workView.phase === 'previewReady' || workView.phase === 'previewing') workView.phase = 'failed';
+      workView.message = message;
+      const preview = workPanelBody?.querySelector('[data-testid="current-work-diff"]');
+      if (preview) preview.remove();
+      const phaseNode = workPanelBody?.querySelector('[data-testid="current-work-phase"], [data-work-testid="work-phase"]');
+      if (phaseNode) { phaseNode.textContent = workPhaseText(); phaseNode.dataset.phase = String(workView.phase ?? 'idle'); }
+    }
+  }
+
+  // Reflects the current writability to an open, preserved work editor in place.
+  // A stopped/read-only state disables preview/save (and drops a now-unusable
+  // preview); once a fresh read confirms the state is writable AND not stopped, the
+  // preview/save controls are re-enabled and a stale stop message is cleared — but
+  // an in-flight save/receipt is never disturbed in either direction.
+  function applyWorkWritabilityInPlace() {
+    if (!workView) return;
+    const form = workPanelBody?.querySelector('form[data-form="current-work"]');
+    if (!form) return;
+    const stopped = writeBlocked || !current.writable;
+    if (stopped) { disableWorkEditorInPlace(current.readOnlyReason || '当前只读或已停写'); return; }
+    // Recovered: re-enable the preview/save controls the preserved form still has.
+    const previewButton = form.querySelector('button[data-work-action="preview"]');
+    if (previewButton) previewButton.disabled = false;
+    const saveButton = form.querySelector('button[data-work-action="save"]');
+    if (saveButton) saveButton.disabled = false;
+    if (workView.phase === 'failed' && workView.message && /只读|停写/.test(workView.message)) {
+      workView.phase = workView.preview ? 'previewReady' : 'idle';
+      workView.message = null;
+      const phaseNode = workPanelBody?.querySelector('[data-testid="current-work-phase"], [data-work-testid="work-phase"]');
+      if (phaseNode) { phaseNode.textContent = workPhaseText(); phaseNode.dataset.phase = String(workView.phase ?? 'idle'); }
+    }
   }
 
   function shortDigest(value) {
@@ -2037,11 +2337,15 @@ export function initializeReview(bootstrap, helpers) {
   function updateSubmitEnabled() {
     const checkboxes = [...panelBody.querySelectorAll('[data-attestation], [data-local-attestation]')];
     const unchecked = checkboxes.some((box) => !box.checked);
+    // A non-writable state blocks submit/preview regardless of writeBlocked: the
+    // buttons must not look usable when the state is read-only (never rely on the
+    // server alone to refuse).
+    const stopped = busy || writeBlocked || !current.writable;
     for (const submit of panelBody.querySelectorAll('[data-submit]')) {
       const needsPreview = submit.dataset.preview === '1';
-      submit.disabled = Boolean(historySelection) || busy || writeBlocked || (needsPreview && !previewState) || (needsPreview && unchecked);
+      submit.disabled = Boolean(historySelection) || stopped || (needsPreview && !previewState) || (needsPreview && unchecked);
     }
-    for (const trigger of panelBody.querySelectorAll('[data-preview-generate]')) trigger.disabled = Boolean(historySelection) || busy || writeBlocked;
+    for (const trigger of panelBody.querySelectorAll('[data-preview-generate]')) trigger.disabled = Boolean(historySelection) || stopped;
   }
 
   function invalidatePreview(message) {
@@ -2573,6 +2877,47 @@ export function initializeReview(bootstrap, helpers) {
     return details;
   }
 
+  // Records the real baseline a review target was opened against: its stable id
+  // plus the state version/digest at open time. A write from this target is only
+  // valid while the state still matches this basis; once a refresh moves the
+  // version/digest the currently rendered target describes an older record, so a
+  // submit must re-check/re-open rather than send old content against a new
+  // baseline. Captured wherever a target is (re)opened.
+  function captureReviewBasis() {
+    if (!panelTarget) { reviewBasis = null; return; }
+    reviewBasis = {
+      targetType: panelTarget.type,
+      targetId: panelTarget.claimId ?? panelTarget.proposalId ?? panelTarget.nodeId ?? null,
+      stateVersion: current.stateVersion,
+      fileDigest: current.fileDigest ?? null,
+    };
+  }
+
+  // True when the open review target must not be written from its current DOM.
+  // Fail closed: a target present without a captured basis is treated as stale
+  // (refuse) rather than trusted. A captured basis that no longer matches the live
+  // state (a refresh moved the version/digest while the same DOM/inputs stayed, or
+  // the target changed) is also stale.
+  function reviewBasisIsStale() {
+    if (!panelTarget) return false;
+    if (!reviewBasis) return true;
+    const sameTarget = reviewBasis.targetType === panelTarget.type
+      && reviewBasis.targetId === (panelTarget.claimId ?? panelTarget.proposalId ?? panelTarget.nodeId ?? null);
+    return !sameTarget
+      || reviewBasis.stateVersion !== current.stateVersion
+      || (reviewBasis.fileDigest && current.fileDigest && reviewBasis.fileDigest !== current.fileDigest);
+  }
+
+  // Blocks a preview/submit carried by a target rendered against an older
+  // baseline. It is a real guard (not just advisory): the write is refused and the
+  // human is told to re-open the target so a fresh baseline is captured. The typed
+  // draft is saved first so the reopen that rebuilds the form reuses it — the stale
+  // notice itself must never discard what the human typed.
+  function rejectStaleReviewBasis(kind) {
+    saveDraft();
+    setStatus(`状态在你查看期间已变化：当前评审目标基于旧记录，${kind}未执行。请重新打开该目标（会按最新状态重建表单，草稿保留）后再操作。`, { error: true, focus: true, code: 'stale_review_basis' });
+  }
+
   function openNode(nodeId, options = {}) {
     if (historySelection) return;
     versionDiffApi?.close();
@@ -2580,6 +2925,7 @@ export function initializeReview(bootstrap, helpers) {
     if (!node) { showMissingTarget('节点', nodeId); return; }
     formRevision += 1;
     panelTarget = { type: 'node', nodeId, trigger: options.trigger ?? panelTarget?.trigger };
+    captureReviewBasis();
     activeDraftCapture = null;
     previewState = null;
     panelTitle.textContent = node.label ?? node.id;
@@ -3002,6 +3348,7 @@ export function initializeReview(bootstrap, helpers) {
     const mode = normalizeMode(options.mode);
     formRevision += 1;
     panelTarget = { type: 'claim', claimId, mode, proposalId: options.proposalId ?? null, trigger: options.trigger ?? null };
+    captureReviewBasis();
     if (!options.fromUrl) rememberMode(panelTarget, mode);
     syncGraphToNode(claim.nodeId);
     panelTitle.textContent = `意图评审 · ${labels.claimStatus[claim.status] ?? claim.status}`;
@@ -3034,6 +3381,7 @@ export function initializeReview(bootstrap, helpers) {
     const mode = normalizeMode(options.mode);
     formRevision += 1;
     panelTarget = { type: 'proposal', proposalId, claimId: claim.id, mode, trigger: options.trigger ?? null };
+    captureReviewBasis();
     if (!options.fromUrl) rememberMode(panelTarget, mode);
     syncGraphToNode(claim.nodeId);
     panelTitle.textContent = `修改提案 · ${labels.proposalStatus[proposal.status] ?? proposal.status}`;
@@ -3183,14 +3531,24 @@ export function initializeReview(bootstrap, helpers) {
     // may land while the human is typing in a draft, and rebuilding that panel
     // would throw away its form element, focus and caret. Only the saved works of
     // a Feature change, so the "related work" block inside an open node panel is
-    // refreshed in place instead of the whole editor.
+    // refreshed in place instead of the whole editor. A state-driven repaint must
+    // never rebuild the work editor while history is active (any reason: loading, a
+    // snapshot 403, a read-only landing): the editor DOM/inputs are preserved and
+    // only its related-work block refreshes. Explicit user open/edit/save calls
+    // `renderWorkPanel` directly and never routes through this guard.
+    if (historySelection) { refreshNodeWorkSection(); return; }
     if (options.workPanel !== false) renderWorkPanel();
     else refreshNodeWorkSection();
   }
 
   function updateGraph() {
-    if (historySelection) return;
-    if (graphApi?.refresh) graphApi.refresh(graphDataFromState(current.state));
+    const identity = {key:currentSnapshotKey(),label:`当前 · v${current.stateVersion}`,current:true};
+    // A verified Now re-read always lands through setCurrentSnapshot: the graph
+    // keeps this as the Now kept underneath any historical view and decides when
+    // to show it. Whether a saved version is on screen, a read is in flight, or
+    // the canvas is mid-transition, review never repaints the canvas from here —
+    // it only tells the graph what the current truth is.
+    graphApi?.setCurrentSnapshot?.(graphDataFromState(current.state), identity);
   }
 
   async function readServerState() {
@@ -3210,6 +3568,15 @@ export function initializeReview(bootstrap, helpers) {
   function applyServerState(body, options = {}) {
     const nextVersion = body.currentStateVersion ?? body.state?.stateVersion ?? current.stateVersion;
     const nextDigest = body.currentDigest || body.fileDigest || current.fileDigest;
+    // A slow `/api/state` read can resolve after a newer one already landed (or after
+    // a verified write bumped the version). Appending a strictly older version would
+    // roll the current state — and the canvas the human is about to write against —
+    // back to a superseded snapshot. Drop such a stale landing; equal-version reads
+    // still apply (e.g. a same-version writability/digest refresh or `applyFreshState`
+    // re-applying the latest body after a `stale_state`).
+    if (Number.isSafeInteger(nextVersion) && Number.isSafeInteger(current.stateVersion) && nextVersion < current.stateVersion) {
+      return false;
+    }
     const changed = nextVersion !== current.stateVersion || (nextDigest && current.fileDigest && nextDigest !== current.fileDigest);
     current = {
       ...current,
@@ -3224,8 +3591,38 @@ export function initializeReview(bootstrap, helpers) {
     stateIdentity = body.stateIdentity || stateIdentity;
     stateLocation = body.stateLocation || stateLocation;
     if (changed && previewState) invalidatePreview('状态版本/摘要已变化，预览与勾选已失效；请重新生成预览。');
+    // A rendered compound review target (claim/proposal) was read against the
+    // previous baseline. Enforcement of the resulting stale-basis write block is
+    // `reviewBasisIsStale()` inside generate/submit; this flag only drives a
+    // one-time notice so the human knows why. The draft is preserved; if the target
+    // really changed they must re-open it. Only review targets (a claim/proposal
+    // form that can be written from) qualify — a `node` panel's work save changes
+    // the version too, but that is a work read-back, not a stale review target, and
+    // must not raise a review advisory over its own "saved" receipt.
+    staleReviewBasis = Boolean(changed && !historySelection
+      && panelTarget && panelTarget.type !== 'node');
+    // A work preview is bound to the version/digest it was generated against.
+    // When that changes, the preview can no longer be saved against the new
+    // state: drop it in place (never a rebuild, never a touch of a running save)
+    // so the display cannot mislead a human into saving a stale preview.
+    if (changed) invalidateWorkPreviewInPlace('状态版本/摘要已变化：工作预览已失效，请重新生成预览后再保存。');
     updateHeader();
-    renderDirectoryHosts({ workPanel: options.workPanel !== false });
+    updateSubmitEnabled();
+    // A historical read must not rebuild either editor: the review form and the
+    // work panel keep the same DOM, inputs, selection and caret, so only the
+    // non-editor directories are repainted in place. `options.preserveEditors` is
+    // computed per request by `refreshState`/`timelineApi.refresh` from that read's
+    // own captured history visit — so a read that began during history, or that saw
+    // history entered/left mid-flight, preserves the editors even after the reader
+    // returned to Now, while a plain read at Now rebuilds them normally.
+    const preserveEditors = options.preserveEditors === true;
+    if (!preserveEditors) renderDirectoryHosts({ workPanel: options.workPanel !== false });
+    else {
+      renderDirectoryHosts({ workPanel: false });
+      // A preserved work editor must still reflect a read-only/stop-write landing
+      // (or recovery) in place: disable/restore its preview/save without a rebuild.
+      if (workView) applyWorkWritabilityInPlace();
+    }
     updateGraph();
     timelineApi?.update(current.state, current.timelineHistory);
     graphTimeApi?.update(current.state, current.timelineHistory);
@@ -3237,10 +3634,57 @@ export function initializeReview(bootstrap, helpers) {
     return applyServerState(await readServerState(), options);
   }
 
+  // Whether a state read that captured `startedInHistory`/`generation` at its start
+  // must preserve the editors when it lands: it began during history, history is
+  // active now, or history was entered/left while it was in flight. Pure per-read
+  // function of the captured values plus the live booleans — no shared mutable read
+  // state — so concurrent reads cannot corrupt each other.
+  function shouldPreserveEditors(startedInHistory, generation) {
+    return startedInHistory || Boolean(historySelection) || historyVisitGeneration !== generation;
+  }
+
   async function refreshState(options = {}) {
+    // A window-focus/visibility/return-to-now state read is a pure GET that must not
+    // reset an editor the human is working in. It captures, per request, whether
+    // history was active and the history visit-generation at start; the outcome is
+    // recomputed from those locals when the body lands (in `applyServerState`) and in
+    // `catch`/`markReadOnly`. Nothing is held in a shared variable, so an unrelated
+    // read starting/landing in between cannot make this one rebuild protected DOM.
+    const startedInHistory = Boolean(historySelection);
+    const generation = historyVisitGeneration;
+    const wasQuiet = Boolean(options.quiet);
     try {
-      const changed = await fetchState({ workPanel: options.workPanel });
-      if (options.restore !== false && panelTarget && (changed || options.forceRestore)) restorePanel();
+      const body = await readServerState();
+      const changed = applyServerState(body, {
+        ...options,
+        preserveEditors: shouldPreserveEditors(startedInHistory, generation),
+      });
+      // The landing already preserved the editors when needed; only rebuild/restore
+      // the review form when this read is a plain one at Now. A rebuild via
+      // `restorePanel()` re-captures the basis from the (new) live state, so it must
+      // not run for a target whose captured basis no longer matches the state that
+      // just landed — that would silently re-bind an old draft/preview to the new
+      // version/digest. The one exception is `options.rebaseOnSuccess`: the read-back
+      // of THIS target's own verified write, where the form should reopen in its
+      // saved (view) state against the new baseline. In every other case the form is
+      // left in place and guarded by `reviewBasisIsStale()` on the next write; only a
+      // genuine re-open rebases.
+      if (shouldPreserveEditors(startedInHistory, generation)) return changed;
+      if (options.restore !== false && panelTarget && (changed || options.forceRestore)) {
+        if (options.rebaseOnSuccess || !reviewBasisIsStale()) restorePanel();
+        else if (previewState) invalidatePreview('状态已在你应用预览后变化：为避免把旧内容绑定到新的版本/摘要，请重新打开该目标再提交。');
+      }
+      if (shouldPreserveEditors(startedInHistory, generation)) return changed;
+      // After a rebuild, remind the human that the open review target was read
+      // against a previous baseline; the draft is kept, but the write should be
+      // re-checked or the target re-opened rather than submitted blind. This notice
+      // never runs on a `quiet` re-read (a save read-back or background event) so it
+      // cannot overwrite a just-shown save receipt; the flag persists for a later
+      // non-quiet interaction.
+      if (staleReviewBasis && !wasQuiet) {
+        staleReviewBasis = false;
+        setStatus('状态在你查看期间已变化：当前评审目标基于旧记录，请核对内容后重新生成预览或重开目标再提交。', { focus: false });
+      }
       if (options.route) routeFromUrl({ focus: options.focus !== false });
       return changed;
     } catch (error) {
@@ -3260,6 +3704,18 @@ export function initializeReview(bootstrap, helpers) {
   async function generatePreview(action, collectPayload, context) {
     if (historySelection) return;
     if (busy) return;
+    // Never generate a preview from a stopped or read-only state; do not rely on
+    // the disabled button or the server alone.
+    if (writeBlocked || !current.writable) {
+      setStatus('当前只读或已停写，不能生成预览。', { error: true, focus: true });
+      return;
+    }
+    // A target opened against an older baseline must not generate a preview that
+    // would be applied as if it described the current state: re-check/re-open first.
+    if (reviewBasisIsStale()) {
+      rejectStaleReviewBasis('预览');
+      return;
+    }
     if (previewState) invalidatePreview();
     let payload;
     try { payload = collectPayload(); } catch (error) { setStatus(error.message, { error: true, focus: true }); return; }
@@ -3275,12 +3731,23 @@ export function initializeReview(bootstrap, helpers) {
     if (target.type === 'proposal') request.targetProposalId = target.proposalId;
     else request.targetClaimId = target.claimId;
     const revisionAtRequest = formRevision;
+    // The version+digest this preview request itself is built against; both are
+    // re-checked after the await so a state change mid-flight cannot let the
+    // preview be applied to a different baseline.
+    const requestBasis = { stateVersion: request.expectedStateVersion, digest: request.expectedDigest };
     setStatus('正在生成预览…', { focus: false });
     setBusy(true);
     try {
       const response = await postJson('/api/preview', request);
       if (revisionAtRequest !== formRevision || panelTarget !== target) {
         setStatus('预览响应返回前表单或目标已变化；这次预览未应用。请重新生成预览。', { error: true, focus: true, code: 'preview_discarded' });
+        return;
+      }
+      // The request's own basis must still be current, independent of whatever
+      // version the response echoes.
+      if (requestBasis.stateVersion !== current.stateVersion
+        || (requestBasis.digest && current.fileDigest && requestBasis.digest !== current.fileDigest)) {
+        setStatus('预览生成期间状态已变化；这次预览基于旧的保存状态，未应用。请刷新并重新生成预览。', { error: true, focus: true, code: 'stale_preview_basis' });
         return;
       }
       if (response.currentStateVersion !== undefined && response.currentStateVersion !== current.stateVersion) {
@@ -3323,6 +3790,19 @@ export function initializeReview(bootstrap, helpers) {
   function submitPreviewAction(context) {
     if (!previewState) { setStatus('预览不存在或已失效，请重新生成预览。', { error: true, focus: true }); return; }
     if (!previewState.digest) { setStatus('预览摘要缺失，请重新生成。', { error: true, focus: true }); return; }
+    // The preview payload was built against the version+digest that existed when
+    // the preview request was made. If the state has since moved on, this preview
+    // describes a baseline that is no longer current: submitting it would apply an
+    // old-basis write to a new baseline. Refuse and require a fresh preview rather
+    // than silently re-binding to the latest state. (The block is normally already
+    // removed in place by applyServerState on change; this closes any leftover-DOM
+    // race, e.g. a refresh landing between render and click.)
+    const basis = previewState.request ?? {};
+    if (basis.expectedStateVersion !== current.stateVersion || basis.expectedDigest !== current.fileDigest) {
+      invalidatePreview('状态版本/摘要已在预览后变化：预览基于旧的保存状态，已停用；请重新生成预览后再保存。');
+      setStatus('状态已在预览后变化：这次预览基于旧的保存状态，未提交。请重新生成预览。', { error: true, focus: true, code: 'stale_preview_basis' });
+      return;
+    }
     const target = previewState.context?.target ?? panelTarget;
     if (!target || panelTarget !== target) {
       setStatus('提交目标已在预览后变化；这次预览未应用，请重新生成预览。', { error: true, focus: true });
@@ -3374,7 +3854,10 @@ export function initializeReview(bootstrap, helpers) {
   async function sendSubmission(command) {
     if (historySelection) return;
     if (busy) return;
-    if (writeBlocked) { setStatus('保存结果待核对或历史不可核验，已停写；不要重复确认。', { error: true, focus: true }); return; }
+    if (writeBlocked || !current.writable) { setStatus('当前只读、已停写或保存结果待核对，已停写；不要重复确认。', { error: true, focus: true }); return; }
+    // A submit carried by an old-DOM callback (same target, refreshed state) must
+    // not send old content against a new baseline: require re-check/re-open.
+    if (reviewBasisIsStale()) { rejectStaleReviewBasis('提交'); return; }
     if (pending) { setStatus('已有未决提交；只能重试原请求，不能生成新 key。请先处理顶部未决提交提示。', { error: true, focus: true }); showPendingBanner(); return; }
     if (previewActions.has(command.action) && !previewState) { setStatus('这个动作必须先由服务端生成预览。', { error: true, focus: true }); return; }
     const target = panelTarget;
@@ -3465,7 +3948,7 @@ export function initializeReview(bootstrap, helpers) {
       const renderButton = button('仅重生成视图', { class: 'btn btn-secondary', 'data-testid': 'render-view' }, renderView);
       statusBox?.append(renderButton);
     }
-    await refreshState({ restore: true, route: false, forceRestore: true });
+    await refreshState({ restore: true, route: false, forceRestore: true, rebaseOnSuccess: true });
     if (outcome === 'saved_view_pending') {
       setStatus('决定已保存，静态地图待更新。可仅重生成视图，不会新增 review。', { focus: true });
       statusBox?.append(button('仅重生成视图', { class: 'btn btn-secondary', 'data-testid': 'render-view' }, renderView));
@@ -3618,7 +4101,7 @@ export function initializeReview(bootstrap, helpers) {
   }
 
   async function renderView() {
-    if (busy) return;
+    if (busy || historySelection) return;
     setBusy(true);
     try {
       const response = await postJson('/api/render', {});
@@ -3664,7 +4147,7 @@ export function initializeReview(bootstrap, helpers) {
   }
 
   doc.addEventListener('click', (event) => {
-    if (historySelection && event.target.closest('[data-action],[data-open-claim],[data-open-proposal],[data-open-node],[data-work-id],[data-work-action],[data-work-focus-node]')) { event.preventDefault(); return; }
+    if (historySelection && event.target.closest('[data-action],[data-open-claim],[data-open-proposal],[data-open-node],[data-work-id],[data-work-action],[data-work-focus-node],[data-preview-generate],#review-render-view')) { event.preventDefault(); return; }
     const workActionButton = event.target.closest('[data-work-action]');
     if (workActionButton) {
       event.preventDefault();
@@ -3807,7 +4290,7 @@ export function initializeReview(bootstrap, helpers) {
   panelClose?.addEventListener('click', () => closePanel());
   roadmapClose?.addEventListener('click', () => closeRoadmapPanel());
   workClose?.addEventListener('click', () => closeWorkPanel());
-  renderViewButton?.addEventListener('click', renderView);
+  renderViewButton?.addEventListener('click', () => { if (!historySelection) void renderView(); });
 
   function initialize() {
     updateHeader();

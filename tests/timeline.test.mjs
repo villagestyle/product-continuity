@@ -295,3 +295,96 @@ test('timeline marks feature checkpoints as continuation, not review', async () 
   assert.ok(receipts.every((event) => event.category === 'checkpoint' && event.title.startsWith('续接记录（非评审）')));
   assert.ok(!timeline.events.some((event) => event.category === 'review'));
 });
+
+// A headless DOM for the time axis: it records listeners so the test can fire the
+// very same events the page wires, and exposes only the members
+// `initializeGraphTime` touches. The global `document` is restored in `finally`.
+function installTimelineDom() {
+  const nodes = new Map();
+  const make = (id) => {
+    const listeners = new Map();
+    return {
+      id, dataset: {}, hidden: false, disabled: false, textContent: '', value: '', max: '0', children: [],
+      addEventListener(type, fn) { const list = listeners.get(type) ?? []; list.push(fn); listeners.set(type, list); },
+      dispatch(type) { for (const fn of listeners.get(type) ?? []) fn(); },
+      setAttribute() {}, replaceChildren() {}, append(...kids) { this.children.push(...kids); },
+      appendChild(kid) { this.children.push(kid); }, querySelector: () => make('q'),
+    };
+  };
+  const get = (selector) => { if (!nodes.has(selector)) nodes.set(selector, make(selector)); return nodes.get(selector); };
+  const previousDocument = globalThis.document;
+  globalThis.document = { querySelector: get };
+  return {
+    previousDocument,
+    restore() { globalThis.document = previousDocument; },
+    range: get('#graph-time-range'), previous: get('#graph-time-previous'),
+    next: get('#graph-time-next'), now: get('#graph-time-now'),
+  };
+}
+
+// Enter history through a real, verified snapshot (writable:false, exact identity),
+// then perform one return-to-Now and report the argument the host received.
+async function timelineReturnToNow(trigger) {
+  const digestA = 'sha256:' + 'a'.repeat(64), digestB = 'sha256:' + 'b'.repeat(64);
+  const state = { stateVersion: 3, project: { id: 'timeline-now-test' } };
+  const bootstrap = {
+    state, stateIdentity: 'timeline-now-test',
+    timelineHistory: { samples: [
+      { source: 'history', stateVersion: 1, digest: digestA, timeBasis: 'review' },
+      { source: 'history', stateVersion: 2, digest: digestB, timeBasis: 'review' },
+      { source: 'current', stateVersion: 3, digest: '', timeBasis: 'unknown' },
+    ], warnings: [] },
+  };
+  let returned;
+  const seen = [];
+  const hooks = {
+    canNavigate: () => true,
+    showCurrent: (options) => { returned = options; },
+    showLoading: () => {},
+    // A verified historical snapshot: the axis only accepts a read that re-verifies
+    // version, digest, project, identity and writable:false for the requested point.
+    loadSnapshot: async (sample) => {
+      seen.push(sample.stateVersion);
+      return { sample, fileDigest: sample.digest,
+        state: { ...state, stateVersion: sample.stateVersion },
+        stateIdentity: bootstrap.stateIdentity, writable: false };
+    },
+    showSnapshot: () => {},
+    showUnavailable: () => { throw new Error('history read must not fall back as verified'); },
+    compare: () => {},
+  };
+  const dom = installTimelineDom();
+  try {
+    const api = initializeGraphTime(bootstrap, hooks);
+    trigger.enter(dom);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(seen.includes(2), 'the axis really entered a verified historical point');
+    returned = undefined;
+    trigger.leave(dom, api);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return returned;
+  } finally { dom.restore(); }
+}
+
+test('nav to Now (axis / previous / next) animates; the explicit return to Now does not', async () => {
+  const fromAxis = await timelineReturnToNow({
+    enter: (dom) => dom.previous.dispatch('click'),             // 2 -> 1 (v2, verified history)
+    leave: (dom) => { dom.range.value = '2'; dom.range.dispatch('input'); }, // scrub onto Now
+  });
+  assert.deepEqual(fromAxis, { snapshotTransition: true });
+  const fromNext = await timelineReturnToNow({
+    enter: (dom) => dom.previous.dispatch('click'),
+    leave: (dom) => { dom.next.dispatch('click'); },            // 1 -> 2 (Now)
+  });
+  assert.deepEqual(fromNext, { snapshotTransition: true });
+  const fromNowButton = await timelineReturnToNow({
+    enter: (dom) => dom.previous.dispatch('click'),
+    leave: (dom) => { dom.now.dispatch('click'); },             // explicit "return to Now"
+  });
+  assert.deepEqual(fromNowButton, { snapshotTransition: false });
+  const fromExport = await timelineReturnToNow({
+    enter: (dom) => dom.previous.dispatch('click'),
+    leave: (_dom, api) => { api.showCurrent(); },               // exported return to Now
+  });
+  assert.deepEqual(fromExport, { snapshotTransition: false });
+});

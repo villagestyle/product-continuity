@@ -2843,8 +2843,20 @@ export async function startReviewService(statePath, options = {}) {
         socket.destroy();
         return;
       }
+      let statusLine = `400 ${http.STATUS_CODES[400]}`;
+      if (error?.code === 'ERR_HTTP_REQUEST_TIMEOUT') {
+        statusLine = `408 ${http.STATUS_CODES[408]}`;
+      } else if (error?.code === 'HPE_HEADER_OVERFLOW') {
+        statusLine = `431 ${http.STATUS_CODES[431]}`;
+      } else if (error?.code === 'HPE_CHUNK_EXTENSIONS_OVERFLOW') {
+        statusLine = `413 ${http.STATUS_CODES[413]}`;
+      }
+      // Stop feeding subsequent buffered bytes into the HTTP parser and tear
+      // down the socket once the error response and FIN are flushed.
+      socket.pause();
       socket.end(
-        'HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+        `HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+        () => socket.destroy(),
       );
     } catch {
       try {
