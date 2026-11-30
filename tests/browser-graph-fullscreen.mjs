@@ -69,16 +69,29 @@ async function clean() {
   assert.deepEqual(await page.evaluate(`({fullscreen:Boolean(document.fullscreenElement),host:document.querySelector(${JSON.stringify(host())}).classList.contains('continuity-fullscreen-host'),scrollLock:document.documentElement.classList.contains('continuity-graph-fullscreen'),selectionLock:document.documentElement.classList.contains('continuity-graph-gesture')})`), { fullscreen: false, host: false, scrollLock: false, selectionLock: false });
 }
 async function bounds() {
-  return page.evaluate(`(()=>{const r=document.querySelector(${JSON.stringify(host())}).getBoundingClientRect();const v=document.querySelector('#graph-viewport').getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,innerWidth,innerHeight,canvasHeight:v.height}})()`);
+  return page.evaluate(`(()=>{
+    const rect=(selector)=>document.querySelector(selector).getBoundingClientRect().toJSON();
+    return {host:rect(${JSON.stringify(host())}),canvas:rect('#graph-viewport'),innerWidth,innerHeight,
+      dock:${isLive()} ? [rect('#graph-time'),rect('#product-timeline')] : []};
+  })()`);
 }
 async function coversWindow() {
-  const box = await bounds();
-  assert.equal(box.x, 0); assert.equal(box.y, 0);
-  assert.equal(box.width, box.innerWidth); assert.equal(box.height, box.innerHeight);
-  assert.ok(box.canvasHeight >= 300, 'Canvas must grow rather than keep its embedded fixed height.');
+  const { host, canvas, dock, innerWidth, innerHeight } = await bounds();
+  assert.equal(host.x, 0); assert.equal(host.y, 0);
+  assert.equal(host.width, innerWidth); assert.equal(host.height, innerHeight);
+  const fitsWindow = (rect) => rect.width > 0 && rect.height > 0 &&
+    rect.left >= -.5 && rect.top >= -.5 && rect.right <= innerWidth + .5 && rect.bottom <= innerHeight + .5;
+  assert.ok(fitsWindow(canvas) && canvas.height >= 300, 'Canvas must stay usable and fit in fullscreen.');
+  if (isLive()) {
+    const [axis, timeline] = dock;
+    assert.ok(fitsWindow(axis) && fitsWindow(timeline), 'The time axis and event dock must both fit in fullscreen.');
+    assert.ok(canvas.bottom <= axis.top + .5 && axis.bottom <= timeline.top + .5,
+      'The live canvas, time axis and event dock must not overlap.');
+  }
   for (const selector of ['#graph-fullscreen', '#graph-zoom-in', '#graph-fit']) {
     assert.equal(await page.evaluate(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return r.top>=0&&r.left>=0&&r.bottom<=innerHeight&&r.right<=innerWidth})()`), true, selector + ' visible in fullscreen');
   }
+  return canvas.height;
 }
 async function check(name, run, options = {}) {
   try {
@@ -112,13 +125,14 @@ try {
     await page.resize(1440, 1000);
     await check('native fullscreen enter/exit preserves automatic-fit zoom and offset', async () => {
       const before = await view();
-      const embedded = await bounds();
+      const embeddedHeight = isLive() ? null : (await bounds()).canvas.height;
       assert.equal(await page.evaluate('document.querySelector("#graph-fullscreen").textContent.trim()'), mode === 'en' ? 'Fullscreen' : '全屏');
       await enter();
       assert.equal(await page.evaluate(`document.fullscreenElement?.id`), host().slice(1), 'Must use the real Fullscreen API, not only CSS.');
       assert.equal(await page.evaluate('document.querySelector("#graph-fullscreen").textContent.trim()'), mode === 'en' ? 'Exit fullscreen' : '退出全屏');
-      await coversWindow();
-      assert.ok((await bounds()).canvasHeight > embedded.canvasHeight);
+      const fullscreenHeight = await coversWindow();
+      // The embedded live dock can extend below the fold; fullscreen fits it and the canvas together.
+      if (!isLive()) assert.ok(fullscreenHeight > embeddedHeight, 'The static canvas should expand in fullscreen.');
       assert.deepEqual(await view(), before);
       await page.screenshot(join(directory, mode + '-native-fullscreen.png'));
       await exit();
@@ -252,6 +266,7 @@ try {
       assert.deepEqual(await view(), before);
       await enter();
       await page.resize(1280, 800);
+      await settle();
       await coversWindow();
       assert.deepEqual(await view(), before);
       await exit();
